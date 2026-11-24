@@ -1,0 +1,46 @@
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from unmarked.errors import Failure
+from unmarked.telegram_io import SpoolInput
+from unmarked.transcode import audio_file, image_file, probe, thumbnail, video_file
+
+
+def test_photo_dimensions_and_spool_validation(tmp_path):
+    source = tmp_path / "original.png"
+    Image.new("RGBA", (600, 200), "violet").save(source)
+    output = tmp_path / "media-0.jpg"
+    assert image_file(source, output, maximum=300) == {"width": 300, "height": 100}
+    assert output.read_bytes()[:2] == b"\xff\xd8"
+    with pytest.raises(Failure):
+        SpoolInput(tmp_path, "../.env", 1000)
+    with SpoolInput(tmp_path, output.name, 100_000).open_checked() as stream:
+        assert stream.read(2) == b"\xff\xd8"
+
+
+def run_ffmpeg(*args: str | Path):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True, capture_output=True)
+
+
+@pytest.mark.skipif(
+    not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg and FFprobe required"
+)
+def test_real_transcoding_merge_audio_and_thumbnail(tmp_path):
+    raw = tmp_path / "original.webm"
+    wave = tmp_path / "sound.wav"
+    run_ffmpeg("-f", "lavfi", "-i", "color=s=320x180:r=10:d=1", "-c:v", "libvpx", raw)
+    run_ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=1", wave)
+    out = tmp_path / "media-0.mp4"
+    details = video_file(raw, wave, out, 1_000_000, False)
+    assert details["width"] == 320 and details["height"] == 180 and details["has_audio"]
+    assert {stream["codec_name"] for stream in probe(out)["streams"]} == {"h264", "aac"}
+    assert out.read_bytes().find(b"moov") < out.read_bytes().find(b"mdat")
+    assert thumbnail(out, tmp_path, 0) == "thumb-0.jpg"
+    for kind, codec in {"mp3": "mp3", "m4a": "aac"}.items():
+        audio = tmp_path / f"media-1.{kind}"
+        audio_file(out, audio, kind)
+        assert probe(audio)["streams"][0]["codec_name"] == codec

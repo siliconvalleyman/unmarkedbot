@@ -1,0 +1,46 @@
+name: Tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_USER: unmarked
+          POSTGRES_PASSWORD: testing
+          POSTGRES_DB: unmarked_test
+        ports: [5432:5432]
+        options: >-
+          --health-cmd "pg_isready -U unmarked -d unmarked_test"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+      redis:
+        image: redis:8-bookworm
+        ports: [6379:6379]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+    env:
+      DATABASE_URL: postgresql+asyncpg://unmarked:testing@127.0.0.1:5432/unmarked_test
+      TEST_DATABASE_URL: postgresql+asyncpg://unmarked:testing@127.0.0.1:5432/unmarked_test
+      TEST_REDIS_URL: redis://127.0.0.1:6379/15
+      BOT_TOKEN: "123456:local-ci-placeholder"
+      POSTGRES_PASSWORD: ci-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: python -m pip install -r requirements.txt && python -m pip install -e '.[test]'
+      - run: ruff check . && ruff format --check .
+      - run: mypy unmarked
+      - run: alembic upgrade head && alembic check
+      - run: pytest -ra
+      - run: alembic downgrade base && alembic upgrade head
+      - run: docker compose config -q && docker compose build bot processor

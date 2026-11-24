@@ -1,0 +1,226 @@
+name: unmarked-robot
+
+x-runtime: &runtime
+  build:
+    context: .
+    target: app
+  image: unmarked-robot-app
+  restart: unless-stopped
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  pids_limit: 96
+
+x-control-env: &control-env
+  DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://unmarked:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/unmarked}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+  BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN in .env}
+  BOT_API_URL: ${BOT_API_URL:-}
+  ADMIN_IDS: ${ADMIN_IDS:-}
+  SUPPORT_CONTACT: ${SUPPORT_CONTACT:-}
+  FREE_DAILY: ${FREE_DAILY:-5}
+  PREMIUM_DAILY: ${PREMIUM_DAILY:-50}
+  FREE_FILE_MB: ${FREE_FILE_MB:-25}
+  PREMIUM_FILE_MB: ${PREMIUM_FILE_MB:-49}
+  PREMIUM_STARS: ${PREMIUM_STARS:-150}
+  REFERRAL_CREDITS: ${REFERRAL_CREDITS:-3}
+  REFERRAL_DOWNLOADS: ${REFERRAL_DOWNLOADS:-2}
+  USER_PER_MINUTE: ${USER_PER_MINUTE:-8}
+  PLATFORM_PER_MINUTE: ${PLATFORM_PER_MINUTE:-60}
+  MAX_LINKS: ${MAX_LINKS:-5}
+  MAX_ATTACHMENTS: ${MAX_ATTACHMENTS:-10}
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-3}
+  DOWNLOAD_TIMEOUT: ${DOWNLOAD_TIMEOUT:-360}
+  TELEGRAM_TIMEOUT: ${TELEGRAM_TIMEOUT:-180}
+  MAX_ATTEMPTS: ${MAX_ATTEMPTS:-3}
+  MENU_MINUTES: ${MENU_MINUTES:-20}
+  RETENTION_DAYS: ${RETENTION_DAYS:-30}
+  CACHE_DAYS: ${CACHE_DAYS:-30}
+  SPOOL: /spool
+  PROCESSOR_URL: http://processor:8090
+  GENERIC_HOSTS: ${GENERIC_HOSTS:-}
+  BROADCAST_PER_SECOND: ${BROADCAST_PER_SECOND:-20}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+services:
+  db:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: unmarked
+      POSTGRES_DB: unmarked
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [control]
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U unmarked -d unmarked"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+
+  redis:
+    image: redis:8-bookworm
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "192mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis-data:/data
+    networks: [control]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 320m
+    cpus: 0.5
+    pids_limit: 32
+
+  migrate:
+    <<: *runtime
+    restart: "no"
+    command: [python, -m, alembic, upgrade, head]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://unmarked:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/unmarked}
+    networks: [control]
+    depends_on:
+      db:
+        condition: service_healthy
+    mem_limit: 256m
+    cpus: 0.5
+
+  egress:
+    <<: *runtime
+    command: [python, -m, unmarked.egress]
+    environment:
+      PROXY_HOST: 0.0.0.0
+    networks: [processing, media-internet]
+    healthcheck:
+      test: [CMD, python, -c, "import socket; socket.create_connection(('127.0.0.1', 3128), 3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 192m
+    cpus: 0.5
+
+  processor:
+    <<: *runtime
+    build:
+      context: .
+      target: processor
+    image: unmarked-robot-processor
+    command: [python, -m, unmarked.processor]
+    environment:
+      SPOOL: /spool
+      PROXY_URL: http://egress:3128
+      PROCESSOR_HOST: 0.0.0.0
+      PROCESSOR_CONCURRENCY: ${PROCESSOR_CONCURRENCY:-3}
+      DOWNLOAD_TIMEOUT: ${DOWNLOAD_TIMEOUT:-360}
+      TELEGRAM_TIMEOUT: ${TELEGRAM_TIMEOUT:-180}
+      MAX_ATTACHMENTS: ${MAX_ATTACHMENTS:-10}
+      DISK_RESERVE_MB: ${DISK_RESERVE_MB:-512}
+      SPOOL_BUDGET_MB: ${SPOOL_BUDGET_MB:-8192}
+      GENERIC_HOSTS: ${GENERIC_HOSTS:-}
+    volumes:
+      - spool:/spool
+    networks: [processing]
+    depends_on:
+      egress:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    mem_limit: ${PROCESSOR_MEMORY:-2g}
+    cpus: ${PROCESSOR_CPUS:-2.5}
+    pids_limit: 192
+
+  bot:
+    <<: *runtime
+    environment:
+      <<: *control-env
+      WEBHOOK_URL: ${WEBHOOK_URL:-}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+    volumes:
+      - spool:/spool:ro
+    networks: [control, telegram-internet]
+    ports:
+      - "127.0.0.1:${WEBHOOK_HOST_PORT:-8080}:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    mem_limit: 384m
+    cpus: 1.0
+
+  worker:
+    <<: *runtime
+    command: [python, -m, unmarked.worker]
+    environment: *control-env
+    volumes:
+      - spool:/spool:ro
+    networks: [control, processing, telegram-internet]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      processor:
+        condition: service_healthy
+    stop_grace_period: 35s
+    healthcheck:
+      test: [CMD, python, -c, "import pathlib,time; assert time.time()-pathlib.Path('/tmp/worker-ready').stat().st_mtime < 45"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    mem_limit: 512m
+    cpus: 1.0
+
+  telegram-api:
+    profiles: [local-api]
+    image: aiogram/telegram-bot-api:latest
+    restart: unless-stopped
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      TELEGRAM_LOCAL: "1"
+    volumes:
+      - telegram-api-data:/var/lib/telegram-bot-api
+    networks: [control, telegram-internet]
+    healthcheck:
+      test: [CMD-SHELL, "test -s /proc/1/status && kill -0 1"]
+      interval: 20s
+      timeout: 4s
+      retries: 5
+    mem_limit: 1024m
+    cpus: 1.0
+    pids_limit: 128
+
+networks:
+  control:
+    internal: true
+  processing:
+    internal: true
+  media-internet:
+  telegram-internet:
+
+volumes:
+  postgres-data:
+  redis-data:
+  spool:
+  telegram-api-data:

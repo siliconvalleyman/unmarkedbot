@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+.deps
+.venv
+spool
+wheelhouse
+build
+dist
+*.egg-info
+**/__pycache__
+.*_cache
+*.dump

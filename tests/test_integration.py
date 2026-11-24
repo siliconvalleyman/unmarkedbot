@@ -1,0 +1,241 @@
+import os
+from datetime import timedelta
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from aiogram.types import SuccessfulPayment
+from sqlalchemy import select
+
+from unmarked.config import Config
+from unmarked.errors import Code, Failure
+from unmarked.models import Job, Referral, Subscription
+from unmarked.payments import Payments
+from unmarked.queue import Queue
+from unmarked.repository import Repository, now
+from unmarked.urls import normalize
+
+pytestmark = pytest.mark.integration
+
+FIRST = "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+SHORT = "https://www.youtube.com/shorts/aqz-KE-bpKQ"
+OTHER = "https://www.instagram.com/p/XYZ/"
+
+
+@pytest.fixture
+async def services():
+    database = os.getenv("TEST_DATABASE_URL")
+    redis_url = os.getenv("TEST_REDIS_URL")
+    if not database or not redis_url:
+        pytest.skip("Set TEST_DATABASE_URL and TEST_REDIS_URL to isolated, migrated test services")
+    if not database.split("?")[0].endswith("_test") or not redis_url.rstrip("/").endswith("/15"):
+        pytest.fail("Integration tests require a database ending in _test and Redis database 15")
+    config = Config(
+        database_url=database,
+        redis_url=redis_url,
+        free_daily=1,
+        premium_daily=10,
+        referral_downloads=2,
+        referral_credits=3,
+        admin_ids="909",
+    )
+    repo = Repository(config)
+    queue = Queue(redis_url)
+    async with repo.engine.begin() as db:
+        from sqlalchemy import text
+
+        await db.execute(
+            text(
+                "TRUNCATE users, media_cache, media_aliases, application_settings, advertisements, "
+                "platform_configuration, broadcasts, admin_audit_logs RESTART IDENTITY CASCADE"
+            )
+        )
+    await queue.redis.flushdb()
+    try:
+        yield repo, queue
+    finally:
+        await queue.redis.aclose()
+        await repo.engine.dispose()
+
+
+async def test_queue_limits_resume_and_cache(services):
+    repo, queue = services
+    await repo.touch(100, None, "en", None)
+    free = await repo.submit(100, normalize(FIRST), 1)
+    assert free.output == "inspect"
+    with pytest.raises(Failure) as duplicate:
+        await repo.submit(100, normalize(FIRST), 1)
+    assert duplicate.value.code == Code.DUPE
+    with pytest.raises(Failure) as limit:
+        await repo.submit(100, normalize(OTHER), 1)
+    assert limit.value.code == Code.LIMIT
+    await queue.publish(free.id, False)
+    await queue.publish("premium", True)
+    assert await queue.next(True) == "premium"
+    assert await queue.next(True) == free.id
+    claimed = await repo.claim(free.id, "owner")
+    assert claimed and claimed.attempt == 1
+    assert await repo.claim(free.id, "racer") is None
+    await repo.wait_for_selection(free.id, "owner", {"choices": [{"key": "720", "size": 4_000_000}]}, 2)
+    with pytest.raises(Failure):
+        await repo.choose(free.id, 200, "720", 3)
+    await repo.choose(free.id, 100, "720", 3)
+    assert await repo.claim(free.id, "downloader")
+    async with repo.sessions.begin() as db:
+        job = await db.get_one(Job, free.id)
+        job.lease_until = now() - timedelta(seconds=1)
+    assert (await repo.active_jobs()) == [(free.id, False)]
+    assert await repo.claim(free.id, "replacement")
+    await repo.finish(free.id, "replacement", Code.NETWORK)
+    assert (await repo.profile(100))[1] == 0
+    await repo.store_cache("key", [{"id": "bot-file-id", "kind": "video", "size": 123}])
+    assert await repo.cache("key", 999)
+    assert not await repo.cache("key", 100)
+    await repo.invalidate_cache("key")
+    assert await repo.cache("key", 999) is None
+
+
+async def test_distinct_referrals_admin_authorization_and_cancellation(services):
+    from unmarked.admin import apply_change
+
+    repo, _ = services
+    await repo.touch(200, None, "ru", 200)
+    await repo.touch(201, None, "ru", 200)
+    await repo.touch(201, None, "en", None)
+    await repo.set_language(201, "uz")
+    assert await repo.touch(201, None, "en", None) == "uz"
+    for _ in range(2):
+        job = await repo.submit(201, normalize(SHORT), 1)
+        await repo.claim(job.id, "worker")
+        await repo.finish(job.id, "worker", media_id="same")
+        async with repo.sessions.begin() as db:
+            from sqlalchemy import update
+
+            from unmarked.models import Usage
+
+            await db.execute(update(Usage).values(used=0).where(Usage.user_id == 201))
+    assert await repo.referral_stats(200) == (1, 0)
+    job = await repo.submit(201, normalize(OTHER), 1)
+    await repo.claim(job.id, "worker")
+    await repo.finish(job.id, "worker", media_id="different")
+    assert await repo.referral_stats(200) == (1, 1)
+    assert (await repo.profile(200))[-1] == 3
+    async with repo.sessions() as db:
+        assert await db.get(Referral, 200) is None
+    with pytest.raises(Failure):
+        await apply_change(repo, None, 201, "ban", 200)
+    await apply_change(repo, None, 909, "ban", 201)
+    with pytest.raises(Failure) as blocked:
+        await repo.submit(201, normalize(OTHER), 1)
+    assert blocked.value.code == Code.BANNED
+    queued = await repo.submit(200, normalize(OTHER), 1)
+    assert (await repo.cancel(200, queued.id))[0].state == "cancelled"
+    assert (await repo.profile(200))[1] == 0
+
+
+async def test_star_payment_verification_renewal_refund_and_expiration(services):
+    repo, _ = services
+    await repo.touch(300, None, "en", None)
+    await repo.touch(301, None, "en", None)
+    bot = AsyncMock()
+    payments = Payments(repo, bot)
+    await payments.invoice(300, "en")
+    payload = bot.create_invoice_link.call_args.kwargs["payload"]
+    price = repo.config.premium_stars
+    assert not await payments.approve(301, payload, "XTR", price, "checkout")
+    assert not await payments.approve(300, payload, "USD", price, "checkout")
+    assert not await payments.approve(300, payload, "XTR", price + 1, "checkout")
+    assert await payments.approve(300, payload, "XTR", price, "checkout")
+    assert await payments.approve(300, payload, "XTR", price, "checkout")
+    assert not await payments.approve(300, payload, "XTR", price, "new-checkout")
+    assert (await repo.profile(300))[0] is None
+    paid = now()
+    data = SuccessfulPayment(
+        currency="XTR",
+        total_amount=price,
+        invoice_payload=payload,
+        is_recurring=True,
+        is_first_recurring=True,
+        telegram_payment_charge_id="initial",
+        provider_payment_charge_id="",
+        subscription_expiration_date=int((paid + timedelta(days=30)).timestamp()),
+    )
+    assert await payments.accept(300, data, paid)
+    assert not await payments.accept(300, data, paid)
+    assert (await repo.profile(300))[0] is not None
+    next_charge = data.model_copy(
+        update={
+            "is_first_recurring": False,
+            "telegram_payment_charge_id": "renewal",
+            "subscription_expiration_date": int((paid + timedelta(days=60)).timestamp()),
+        }
+    )
+    assert await payments.accept(300, next_charge, paid + timedelta(days=30))
+    await payments.refund(909, "renewal")
+    assert len(await payments.history(300)) == 2
+    assert (await repo.profile(300))[0] < paid + timedelta(days=31)
+    async with repo.sessions.begin() as db:
+        current = await db.scalar(select(Subscription))
+        current.expires_at = now() - timedelta(seconds=1)
+    assert (await repo.profile(300))[0] is None
+
+
+async def test_rate_limit_and_exclusive_lock(services):
+    _, queue = services
+    await queue.rate("bucket", 1)
+    with pytest.raises(Failure) as limited:
+        await queue.rate("bucket", 1)
+    assert limited.value.code == Code.RATE
+    async with queue.lock("same", 5) as first:
+        async with queue.lock("same", 5) as second:
+            assert first and not second
+    async with queue.lock("same", 5) as free:
+        assert free
+
+
+async def test_worker_reuses_file_id_and_recovers_stale_cache(services, monkeypatch):
+    from types import SimpleNamespace
+
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import SendVideo
+    from aiohttp import ClientSession
+
+    from unmarked.models import History
+    from unmarked.worker import Worker
+
+    repo, queue = services
+    bot = AsyncMock()
+    bot.send_video.return_value = SimpleNamespace(
+        photo=None, video=SimpleNamespace(file_id="telegram-video"), message_id=44
+    )
+    link = normalize(SHORT)
+    for user in (301, 302, 303):
+        await repo.touch(user, None, "en", None)
+    async with ClientSession() as http:
+        monkeypatch.setattr(http, "delete", MagicMock())
+        worker = Worker(repo.config, repo, queue, bot, http)
+        processor = AsyncMock(
+            return_value={
+                "media_id": "canonical",
+                "files": [{"kind": "video", "path": "media-0.mp4", "size": 100}],
+            }
+        )
+        monkeypatch.setattr(worker, "request", processor)
+        job1 = await repo.submit(301, link, None)
+        await worker.run_one(job1.id)
+        job2 = await repo.submit(302, link, None)
+        await worker.run_one(job2.id)
+        assert processor.await_count == 1
+        assert bot.send_video.call_args.args[1] == "telegram-video"
+        bot.send_video.side_effect = [
+            TelegramBadRequest(
+                method=SendVideo(chat_id=303, video="telegram-video"), message="wrong file identifier"
+            ),
+            bot.send_video.return_value,
+        ]
+        job3 = await repo.submit(303, link, None)
+        await worker.run_one(job3.id)
+        assert processor.await_count == 2
+    async with repo.sessions() as db:
+        assert (await db.get_one(History, job1.id)).outcome == "success"
+        assert (await db.get_one(History, job2.id)).cache_hit
+        assert (await db.get_one(History, job3.id)).outcome == "success"

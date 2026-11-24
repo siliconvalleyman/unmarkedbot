@@ -1,0 +1,481 @@
+import asyncio
+import contextlib
+import json
+import re
+import signal
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.redis import RedisStorage
+from aiogram.methods import GetUpdates
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChat,
+    CallbackQuery,
+    InlineKeyboardButton,
+    Message,
+    PreCheckoutQuery,
+    TelegramObject,
+    Update,
+)
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from aiohttp import web
+from redis.exceptions import RedisError
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+
+from unmarked.admin import router as admin_router
+from unmarked.config import Config
+from unmarked.errors import Code, Failure, configure_logging, log
+from unmarked.i18n import ADMIN, COMMANDS, LANGUAGES, language, tr
+from unmarked.payments import Payments
+from unmarked.queue import Queue
+from unmarked.repository import Repository
+from unmarked.telegram_io import bot_for, button, erase, keyboard, remove_buttons, status
+from unmarked.urls import find_links, normalize
+
+ID = re.compile(r"^[0-9a-f]{32}$")
+REFERRAL = re.compile(r"^/start(?:@[A-Za-z0-9_]+)?\s+r_([1-9]\d{0,18})$")
+router = Router(name="users")
+router.message.filter(F.chat.type == "private")
+
+
+class Accounts(BaseMiddleware):
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        update = event if isinstance(event, Update) else data.get("event_update")
+        user = data.get("event_from_user")
+        if user is None:
+            if isinstance(update, Update):
+                source = update.message or update.callback_query or update.pre_checkout_query
+                user = source.from_user if source else None
+        if user is None:
+            return await handler(event, data)
+        message = update.message if isinstance(update, Update) else None
+        callback = update.callback_query if isinstance(update, Update) else None
+        if (
+            message
+            and message.chat.type != "private"
+            or callback
+            and (not isinstance(callback.message, Message) or callback.message.chat.id != user.id)
+        ):
+            return None
+        checkout = update.pre_checkout_query if isinstance(update, Update) else None
+        critical = bool(message and (message.successful_payment or message.refunded_payment))
+        lang = language(user.language_code)
+        data["lang"] = lang
+        try:
+            referred = REFERRAL.fullmatch(message.text or "") if message else None
+            inviter = int(referred[1]) if referred and int(referred[1]) <= 2**63 - 1 else None
+            data["lang"] = lang = await data["repo"].touch(user.id, user.username, lang, inviter)
+            return await handler(event, data)
+        except Failure as exc:
+            code = exc.code
+        except (SQLAlchemyError, RedisError, TelegramAPIError, OSError, TimeoutError) as exc:
+            if critical:
+                raise
+            log.warning("bot_dependency_%s", type(exc).__name__)
+            code = Code.SERVICE
+        if checkout:
+            await checkout.answer(ok=False, error_message=tr(lang, "payment_error"))
+        elif message:
+            with contextlib.suppress(TelegramAPIError):
+                await message.answer(tr(lang, code))
+        elif callback:
+            with contextlib.suppress(TelegramAPIError):
+                await callback.answer(tr(lang, code)[:195], show_alert=True)
+        return None
+
+
+@router.message(CommandStart())
+async def start(message: Message, lang: str):
+    await message.answer(tr(lang, "start"))
+
+
+@router.message(Command("help", "terms", "privacy", "support", "paysupport", "language"))
+async def information(message: Message, command, lang: str, config: Config):
+    name = command.command
+    if name == "language":
+        menu = keyboard([[button(label, f"l:{key}")] for key, label in LANGUAGES.items()])
+        await message.answer(tr(lang, name), reply_markup=menu)
+    elif name in ("support", "paysupport"):
+        key = "pay_support" if name == "paysupport" else "support"
+        contact = config.support_contact
+        await message.answer(tr(lang, key, contact=contact) if contact else tr(lang, "no_support"))
+    else:
+        await message.answer(tr(lang, name, days=config.retention_days))
+
+
+@router.message(Command("profile"))
+async def profile(message: Message, lang: str, repo: Repository):
+    assert message.from_user
+    premium, used, limit, credits = await repo.profile(message.from_user.id)
+    tier = (
+        "FREE" if not premium else "PREMIUM · " + tr(lang, "until", date=premium.strftime("%Y-%m-%d %H:%M"))
+    )
+    await message.answer(tr(lang, "profile", tier=tier, used=used, limit=limit, credits=credits))
+
+
+@router.message(Command("referral"))
+async def referral(message: Message, lang: str, repo: Repository, config: Config, bot: Bot):
+    assert message.from_user
+    total, paid = await repo.referral_stats(message.from_user.id)
+    me = await bot.me()
+    await message.answer(
+        tr(
+            lang,
+            "referral",
+            link=f"https://t.me/{me.username}?start=r_{message.from_user.id}",
+            total=total,
+            paid=paid,
+            reward=config.referral_credits,
+            minimum=config.referral_downloads,
+        )
+    )
+
+
+@router.message(Command("premium"))
+async def premium(message: Message, lang: str, repo: Repository, config: Config, payments: Payments):
+    assert message.from_user
+    user_id = message.from_user.id
+    plans = await payments.subscriptions(user_id)
+    tier, *_ = await repo.profile(user_id)
+    caption = tr(
+        lang,
+        "premium",
+        price=await repo.get_setting("premium_stars"),
+        limit=await repo.get_setting("premium_daily"),
+        size=config.file_bytes(True) // 1_000_000,
+    )
+    if tier:
+        caption += "\n\n" + tr(lang, "until", date=tier.strftime("%Y-%m-%d %H:%M"))
+    rows = [[button(tr(lang, "history"), "p:history")]]
+    if not plans:
+        rows.insert(0, [button(tr(lang, "buy"), "p:buy")])
+    for plan in plans[:5]:
+        mode = "off" if plan.auto_renew else "on"
+        rows.insert(0, [button(tr(lang, "renew_" + mode), f"p:{mode}:{plan.invoice_id}")])
+    await message.answer(caption, reply_markup=keyboard(rows))
+
+
+@router.callback_query(F.data.startswith("p:"))
+async def premium_action(query: CallbackQuery, lang: str, payments: Payments, queue: Queue):
+    assert isinstance(query.message, Message)
+    user = query.from_user.id
+    action = (query.data or "")[2:]
+    await queue.rate(f"payment:{user}", 8)
+    if action == "buy":
+        url = await payments.invoice(user, lang)
+        await query.answer()
+        await query.message.answer(
+            tr(lang, "buy"),
+            reply_markup=keyboard([[InlineKeyboardButton(text=tr(lang, "buy"), url=url)]]),
+        )
+    elif action == "history":
+        history = await payments.history(user)
+        await query.answer()
+        caption = "\n\n".join(
+            f"{item.created_at:%Y-%m-%d} · {item.amount} ⭐ · "
+            f"{tr(lang, 'refunded' if item.refunded_at else 'paid')}\n{item.charge_id}"
+            for item in history
+        )
+        await query.message.answer(caption or tr(lang, "no_payments"))
+    elif action.startswith(("on:", "off:")):
+        mode, invoice_id = action.split(":")
+        if not ID.fullmatch(invoice_id):
+            raise Failure(Code.EXPIRED)
+        await payments.renew(user, invoice_id, mode == "on")
+        await query.answer(tr(lang, "renew_changed"))
+        await query.message.edit_reply_markup()
+
+
+@router.pre_checkout_query()
+async def pre_checkout(query: PreCheckoutQuery, lang: str, payments: Payments):
+    async with asyncio.timeout(8):
+        ok = await payments.approve(
+            query.from_user.id, query.invoice_payload, query.currency, query.total_amount, query.id
+        )
+    await query.answer(ok=ok, error_message=None if ok else tr(lang, "payment_error"))
+
+
+@router.message(F.successful_payment)
+async def successful_payment(message: Message, lang: str, payments: Payments):
+    assert message.successful_payment and message.from_user
+    try:
+        changed = await payments.accept(message.from_user.id, message.successful_payment, message.date)
+        if changed:
+            with contextlib.suppress(TelegramAPIError):
+                await message.answer(tr(lang, "payment_ok"))
+    except Failure:
+        log.warning("payment_verification_rejected")
+        await message.answer(tr(lang, "payment_error"))
+
+
+@router.message(F.refunded_payment)
+async def refunded_payment(message: Message, payments: Payments):
+    assert message.refunded_payment
+    refund = message.refunded_payment
+    if refund.currency == "XTR":
+        await payments.external_refund(
+            message.chat.id,
+            refund.telegram_payment_charge_id,
+            refund.total_amount,
+            refund.invoice_payload,
+        )
+
+
+@router.callback_query(F.data.startswith("l:"))
+async def select_language(query: CallbackQuery, repo: Repository):
+    code = (query.data or "")[2:]
+    if code not in LANGUAGES:
+        raise Failure(Code.EXPIRED)
+    await repo.set_language(query.from_user.id, code)
+    await query.answer(tr(code, "language_saved"))
+    if isinstance(query.message, Message):
+        await query.message.edit_text(tr(code, "language_saved"))
+
+
+@router.message(Command("cancel"))
+async def cancel(message: Message, bot: Bot, state: FSMContext, lang: str, repo: Repository):
+    assert message.from_user
+    await state.clear()
+    jobs = await repo.cancel(message.from_user.id)
+    for job in jobs:
+        await remove_buttons(bot, job.user_id, job.menu_message)
+        await status(bot, job.user_id, job.status_message, tr(lang, Code.CANCELLED))
+    await message.answer(tr(lang, Code.CANCELLED if jobs else "cancel_none"))
+
+
+async def publish(queue: Queue, job) -> None:
+    try:
+        await queue.publish(job.id, job.premium)
+    except RedisError:
+        log.warning("queue_publish_deferred")
+
+
+async def submit(
+    message: Message,
+    source: str,
+    lang: str,
+    config: Config,
+    repo: Repository,
+    queue: Queue,
+    output: str | None = None,
+):
+    link = normalize(source, config.extra_hosts)
+    await queue.rate(f"platform:{link.platform}", config.platform_per_minute)
+    progress = await message.answer(tr(lang, "processing"))
+    try:
+        job = await repo.submit(message.chat.id, link, progress.message_id, output)
+    except Failure as exc:
+        await progress.edit_text(tr(lang, exc.code))
+        return
+    except (SQLAlchemyError, RedisError, OSError):
+        await progress.edit_text(tr(lang, Code.SERVICE))
+        return
+    await publish(queue, job)
+
+
+@router.callback_query(F.data.startswith(("f:", "c:", "m:")))
+async def media_action(
+    query: CallbackQuery, lang: str, config: Config, repo: Repository, queue: Queue, bot: Bot
+):
+    assert isinstance(query.message, Message)
+    message, user_id = query.message, query.from_user.id
+    kind, _, tail = (query.data or "").partition(":")
+    token, _, output = tail.partition(":")
+    if not ID.fullmatch(token):
+        raise Failure(Code.EXPIRED)
+    if kind == "c":
+        jobs = await repo.cancel(user_id, token)
+        if not jobs:
+            raise Failure(Code.EXPIRED)
+        await query.answer(tr(lang, Code.CANCELLED))
+        if jobs[0].menu_message == message.message_id:
+            await erase(bot, user_id, message.message_id)
+        return
+    await queue.rate(f"user:{user_id}", config.user_per_minute)
+    if kind == "f":
+        old = await repo.job(token, user_id)
+        if old.menu_message != message.message_id:
+            raise Failure(Code.EXPIRED)
+        progress = await message.answer(tr(lang, "downloading"))
+        try:
+            job = await repo.choose(token, user_id, output, progress.message_id)
+        except BaseException:
+            await erase(bot, user_id, progress.message_id)
+            raise
+        await publish(queue, job)
+        await query.answer()
+        await remove_buttons(bot, user_id, message.message_id)
+    elif kind == "m":
+        raw = await queue.redis.get(f"unmarked:convert:{token}")
+        grant = json.loads(raw) if raw else {}
+        if grant.get("user") != user_id:
+            raise Failure(Code.EXPIRED)
+        await query.answer()
+        try:
+            await submit(message, grant["source"], lang, config, repo, queue, output="mp3")
+        except Failure as exc:
+            await message.answer(tr(lang, exc.code))
+
+
+@router.message(F.text | F.caption)
+async def links(message: Message, lang: str, config: Config, repo: Repository, queue: Queue):
+    assert message.from_user
+    value = message.text or message.caption or ""
+    if value.startswith("/"):
+        return
+    entities = message.entities or message.caption_entities or []
+    embedded = [
+        entity.url or entity.extract_from(value) for entity in entities if entity.type in ("url", "text_link")
+    ]
+    urls = find_links(value, embedded, config.max_links)
+    if not urls:
+        await message.answer(tr(lang, "help"))
+        return
+    await queue.rate(f"user:{message.from_user.id}", config.user_per_minute)
+    seen = set()
+    for url in urls:
+        try:
+            canonical = normalize(url, config.extra_hosts).url
+            if canonical in seen:
+                continue
+            seen.add(canonical)
+            await submit(message, canonical, lang, config, repo, queue)
+        except Failure as exc:
+            await message.answer(tr(lang, exc.code))
+
+
+async def register(bot: Bot, config: Config) -> None:
+    for index, code in enumerate(LANGUAGES, start=1):
+        commands = [BotCommand(command=row[0], description=row[index]) for row in COMMANDS]
+        await bot.set_my_commands(commands, language_code=code)
+        if code == "ru":
+            await bot.set_my_commands(commands)
+        for admin in config.admins:
+            with contextlib.suppress(TelegramAPIError):
+                await bot.set_my_commands(
+                    [*commands, BotCommand(command=ADMIN[0], description=ADMIN[index])],
+                    scope=BotCommandScopeChat(chat_id=admin),
+                    language_code=code,
+                )
+                if code == "ru":
+                    await bot.set_my_commands(
+                        [*commands, BotCommand(command=ADMIN[0], description=ADMIN[index])],
+                        scope=BotCommandScopeChat(chat_id=admin),
+                    )
+
+
+def dispatcher(config: Config, repo: Repository, queue: Queue, bot: Bot) -> Dispatcher:
+    storage = RedisStorage(queue.redis, state_ttl=600, data_ttl=600)
+    dp = Dispatcher(
+        storage=storage,
+        events_isolation=storage.create_isolation(),
+        config=config,
+        repo=repo,
+        queue=queue,
+        payments=Payments(repo, bot),
+    )
+    dp.update.middleware(Accounts())
+    dp.include_routers(admin_router, router)
+    return dp
+
+
+async def poll(dp: Dispatcher, bot: Bot):
+    await bot.delete_webhook(drop_pending_updates=False)
+    offset = None
+    allowed = dp.resolve_used_update_types()
+    while True:
+        try:
+            updates = await bot(
+                GetUpdates(offset=offset, timeout=25, allowed_updates=allowed), request_timeout=35
+            )
+            for update in updates:
+                await dp.feed_update(bot, update)
+                offset = update.update_id + 1
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after)
+        except (SQLAlchemyError, RedisError, TelegramAPIError, OSError, TimeoutError) as exc:
+            log.warning("polling_dependency_%s", type(exc).__name__)
+            await asyncio.sleep(3)
+        except Exception as exc:
+            log.error("polling_iteration_%s", type(exc).__name__)
+            await asyncio.sleep(3)
+
+
+async def main():
+    config = Config()
+    configure_logging(config.log_level)
+    repo, queue, bot = Repository(config), Queue(config.redis_url), bot_for(config)
+    dp = dispatcher(config, repo, queue, bot)
+    await register(bot, config)
+
+    async def health(request):
+        try:
+            async with repo.engine.connect() as connection:
+                await connection.execute(text("SELECT 1"))
+            await queue.redis.ping()
+            return web.json_response({"ready": True})
+        except (SQLAlchemyError, RedisError, OSError):
+            return web.json_response({"ready": False}, status=503)
+
+    app = web.Application(client_max_size=1_048_576)
+    app.router.add_get("/health", health)
+    if config.webhook_url:
+        SimpleRequestHandler(
+            dp,
+            bot,
+            handle_in_background=False,
+            secret_token=config.webhook_secret,
+        ).register(app, path="/telegram")
+        setup_application(app, dp, bot=bot)
+        await bot.set_webhook(
+            config.webhook_url.rstrip("/") + "/telegram",
+            secret_token=config.webhook_secret,
+            allowed_updates=dp.resolve_used_update_types(),
+        )
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(signum, stop.set)
+        except NotImplementedError:
+            signal.signal(signum, lambda *_: loop.call_soon_threadsafe(stop.set))
+    polling = None
+    try:
+        await web.TCPSite(runner, "0.0.0.0", config.webhook_port).start()
+        if config.webhook_url:
+            await stop.wait()
+        else:
+            polling = asyncio.create_task(poll(dp, bot))
+            waiting = asyncio.create_task(stop.wait())
+            try:
+                completed, _ = await asyncio.wait((waiting, polling), return_when=asyncio.FIRST_COMPLETED)
+                if polling in completed:
+                    polling.result()
+            finally:
+                waiting.cancel()
+    finally:
+        if polling:
+            polling.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await polling
+        await runner.cleanup()
+        await bot.session.close()
+        await queue.redis.aclose()
+        await repo.engine.dispose()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
