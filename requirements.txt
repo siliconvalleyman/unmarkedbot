@@ -1,0 +1,9 @@
+aiogram==3.34.0
+SQLAlchemy==2.0.58
+alembic==1.20.1
+asyncpg==0.32.0
+redis==8.2.0
+yt-dlp[default]==2026.11.23
+gallery-dl==1.32.21
+Pillow==13.0.0
+pydantic-settings==2.16.3

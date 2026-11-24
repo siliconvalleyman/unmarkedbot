@@ -1,0 +1,304 @@
+import json
+import os
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import requests
+from yt_dlp import YoutubeDL
+from yt_dlp.utils import DownloadError, ExtractorError
+
+from unmarked.config import MB, Config
+from unmarked.errors import Code, Failure, extract_failure
+from unmarked.formats import Choice, choices, compatible, positive
+from unmarked.gallery import anonymous_http, attachment, gallery_items, resolve_link, threads_items
+from unmarked.repository import digest
+from unmarked.transcode import audio_file, image_file, thumbnail, video_file
+from unmarked.urls import ADAPTERS, Mode, http_parts, normalize
+
+
+class Quiet:
+    def debug(self, message):
+        pass
+
+    def warning(self, message):
+        pass
+
+    def error(self, message):
+        pass
+
+
+def fetch(session, url: str, target: Path, ceiling: int) -> None:
+    http_parts(url)
+    with session.get(url, stream=True, timeout=(10, 20)) as response:
+        http_parts(response.url)
+        if response.status_code == 429:
+            raise Failure(Code.RATE)
+        if response.status_code in (401, 403):
+            raise Failure(Code.RESTRICTED)
+        if response.status_code >= 500:
+            raise Failure(Code.NETWORK)
+        if response.status_code != 200:
+            raise Failure(Code.UNAVAILABLE)
+        length = response.headers.get("content-length", "")
+        if length.isdecimal() and int(length) > ceiling:
+            raise Failure(Code.SIZE)
+        with target.open("wb") as output:
+            count = 0
+            for chunk in response.iter_content(65536):
+                count += len(chunk)
+                if count > ceiling:
+                    raise Failure(Code.SIZE)
+                output.write(chunk)
+
+
+def process(request: dict, work: Path, config: Config) -> dict:
+    source = normalize(request["url"], config.extra_hosts)
+    mode, limit = request["output"], request["limit"]
+    budget = request["budget"]
+    with anonymous_http(config.proxy_url) as session:
+        link = resolve_link(source, session, config.extra_hosts)
+        if mode == "inspect" and link.mode != Mode.FORMATS:
+            raise Failure(Code.FORMAT)
+        media_id = digest(link.platform, link.url)
+        adapter = next((a for a in ADAPTERS if a.name == link.platform), None)
+        if link.platform == "generic":
+            direct = attachment(link.url)
+            suffix = Path(urlsplit(link.url).path).suffix.lower()
+            direct_kind = (
+                direct.kind if direct else "m4a" if suffix in (".mp3", ".m4a", ".ogg", ".wav") else None
+            )
+            if direct_kind and mode in ("auto", "mp3", "m4a"):
+                if direct_kind == "photo" and mode != "auto":
+                    raise Failure(Code.FORMAT)
+                kind = direct_kind if mode == "auto" else mode
+                raw = work / "source"
+                fetch(session, link.url, raw, min(limit * (2 if kind in ("mp3", "m4a") else 1), budget // 2))
+                return {"media_id": media_id, "files": [convert(raw, None, kind, work, 0, limit, True)]}
+        gallery = []
+        if mode in ("auto", "mp3") and adapter and adapter.gallery:
+            gallery = (
+                threads_items(link, session, config.max_attachments)
+                if link.platform == "threads"
+                else gallery_items(link, config.proxy_url, config.max_attachments)
+            )
+        if gallery and mode == "auto" and (len(gallery) > 1 or gallery[0].kind == "photo"):
+            attachments = []
+            for index, item in enumerate(gallery):
+                if sum(path.stat().st_size for path in work.iterdir()) + limit > budget:
+                    raise Failure(Code.DISK)
+                raw = work / f"source-{index}"
+                fetch(session, item.url, raw, limit)
+                attachments.append(convert(raw, None, item.kind, work, index, limit, False))
+                raw.unlink()
+            return {"media_id": media_id, "files": attachments}
+        if gallery and mode == "mp3":
+            video = next((entry for entry in gallery if entry.kind == "video"), None)
+            if video is None:
+                raise Failure(Code.FORMAT)
+            raw = work / "source"
+            fetch(session, video.url, raw, min(limit * 3, budget // 2))
+            return {"media_id": media_id, "files": [convert(raw, None, mode, work, 0, limit, False)]}
+
+        def progress(event):
+            if event.get("status") != "downloading":
+                return
+            total = event.get("total_bytes") or event.get("total_bytes_estimate")
+            downloaded = event.get("downloaded_bytes", 0)
+            if downloaded > min(budget // 2, limit * 3):
+                raise Failure(Code.SIZE)
+            if total:
+                temp = work / "progress.tmp"
+                temp.write_text(str(max(0, min(99, int(100 * downloaded / total)))), encoding="ascii")
+                temp.replace(work / "progress")
+
+        params = {
+            "logger": Quiet(),
+            "quiet": True,
+            "no_warnings": True,
+            "ignore_no_formats_error": True,
+            "noplaylist": True,
+            "playlistend": config.max_attachments,
+            "proxy": config.proxy_url,
+            "socket_timeout": 18,
+            "retries": 0,
+            "fragment_retries": 0,
+            "extractor_retries": 0,
+            "hls_prefer_native": True,
+            "ffmpeg_location": str(work / "no-external-downloader"),
+            "enable_file_urls": False,
+            "skip_unavailable_fragments": False,
+            "progress_hooks": [progress],
+            "cachedir": False,
+            "overwrites": True,
+            "default_search": "error",
+            "allowed_extractors": ["default", "generic"],
+        }
+        try:
+            with YoutubeDL(params) as downloader:
+                info = downloader.extract_info(link.url, download=False)
+                if not info or info.get("is_live"):
+                    raise Failure(Code.UNAVAILABLE)
+                entries = [entry for entry in info.get("entries", [info]) if entry][: config.max_attachments]
+                if not entries:
+                    raise Failure(Code.UNAVAILABLE)
+                for entry in entries:
+                    if entry.get("availability") in {
+                        "private",
+                        "premium_only",
+                        "subscriber_only",
+                        "needs_auth",
+                    }:
+                        raise Failure(Code.RESTRICTED)
+                    if entry.get("has_drm"):
+                        raise Failure(Code.RESTRICTED)
+                extractor = str(info.get("extractor_key") or info.get("extractor") or "")
+                identifier = info.get("id")
+                if identifier and extractor.lower() != "generic":
+                    media_id = digest(link.platform, extractor.lower(), str(identifier))
+                if mode == "inspect":
+                    if len(entries) != 1:
+                        raise Failure(Code.FORMAT)
+                    return inspect(entries[0], media_id, limit, work, session)
+                files = []
+                for index, entry in enumerate(entries):
+                    if sum(path.stat().st_size for path in work.iterdir()) + limit > budget:
+                        raise Failure(Code.DISK)
+                    files.append(download(downloader, entry, mode, work, index, limit))
+                return {"media_id": media_id, "files": files}
+        except (DownloadError, ExtractorError, Failure) as exc:
+            failure = exc if isinstance(exc, Failure) else extract_failure(str(exc))
+            if (
+                not gallery
+                or mode != "auto"
+                or failure.code not in (Code.FORMAT, Code.UNAVAILABLE, Code.SIZE)
+            ):
+                if failure is exc:
+                    raise
+                raise failure from exc
+            raw = work / "source"
+            fetch(session, gallery[0].url, raw, min(limit * 2, budget // 2))
+            return {
+                "media_id": media_id,
+                "files": [convert(raw, None, gallery[0].kind, work, 0, limit, True)],
+            }
+
+
+def inspect(info: dict, media_id: str, limit: int, work: Path, session) -> dict:
+    formats = choices(info, limit, interactive=True)
+    if not formats:
+        raise Failure(Code.SIZE if choices(info, 2_000 * MB, interactive=True) else Code.FORMAT)
+    poster = None
+    if isinstance(info.get("thumbnail"), str):
+        try:
+            poster_source = work / "poster-source"
+            fetch(session, info["thumbnail"], poster_source, 5 * MB)
+            image_file(poster_source, work / "poster.jpg", maximum=1280, budget=2 * MB)
+            poster = "poster.jpg"
+        except (Failure, requests.RequestException):
+            pass
+    return {
+        "media_id": media_id,
+        "title": str(info.get("title") or "")[:180],
+        "duration": int(positive(info.get("duration")) or 0),
+        "poster": poster,
+        "choices": [option.dict() for option in formats],
+    }
+
+
+def download(ydl, entry: dict, mode: str, work: Path, index: int, limit: int) -> dict:
+    options = choices(entry, limit, interactive=False)
+    if mode != "auto":
+        options = [option for option in options if option.key == mode]
+    else:
+        options = [option for option in options if option.key != "mp3"]
+    if not options:
+        raise Failure(Code.SIZE if choices(entry, 2000 * MB, interactive=False) else Code.FORMAT)
+    formats = {str(fmt["format_id"]): fmt for fmt in entry.get("formats") or [entry] if compatible(fmt)}
+    last_error = Failure(Code.SIZE)
+    for index_option, option in enumerate(options):
+        main = work / f"stream-{index}-a"
+        extra = work / f"stream-{index}-b"
+        try:
+            get_stream(ydl, entry, formats, option, main, extra, limit)
+            kind = option.key if option.key in ("mp3", "m4a") else "video"
+            return convert(
+                main,
+                extra if option.audio else None,
+                kind,
+                work,
+                index,
+                limit,
+                mode == "auto" and index_option == len(options) - 1,
+            )
+        except Failure as exc:
+            if exc.code not in (Code.SIZE, Code.PROCESS) or mode != "auto":
+                raise
+            last_error = exc
+        finally:
+            main.unlink(missing_ok=True)
+            extra.unlink(missing_ok=True)
+    raise last_error
+
+
+def get_stream(ydl, entry: dict, formats: dict, option: Choice, main: Path, extra: Path, limit: int) -> None:
+    ydl.params["max_filesize"] = limit * (3 if option.key in ("mp3", "m4a") else 1)
+    for format_id, target in ((option.video, main), (option.audio, extra)):
+        if format_id is None:
+            continue
+        selected = {**entry, **formats[format_id]}
+        selected.pop("requested_formats", None)
+        selected.pop("requested_downloads", None)
+        url = selected.get("url")
+        if not isinstance(url, str):
+            raise Failure(Code.FORMAT)
+        http_parts(url)
+        ok, _ = ydl.dl(str(target), selected)
+        if not ok or not target.is_file() or not target.stat().st_size:
+            raise Failure(Code.SIZE if not ok else Code.UNAVAILABLE)
+
+
+def convert(raw: Path, audio: Path | None, kind: str, work: Path, index: int, limit: int, optimize: bool):
+    ext = {"photo": "jpg", "video": "mp4"}.get(kind, kind)
+    output = work / f"media-{index}.{ext}"
+    details: dict = {}
+    if kind == "photo":
+        details = image_file(raw, output, budget=min(limit, 9 * MB))
+        if max(details["width"], details["height"]) > 20 * min(details["width"], details["height"]):
+            kind = "document"
+    elif kind == "video":
+        details = video_file(raw, audio, output, limit, optimize)
+        details["thumbnail"] = thumbnail(output, work, index)
+    else:
+        audio_file(raw, output, kind)
+        kind = "audio"
+    size = output.stat().st_size
+    if not 0 < size <= limit:
+        raise Failure(Code.SIZE)
+    return {"kind": kind, "path": output.name, "size": size, **details}
+
+
+def main():
+    work = Path.cwd()
+    try:
+        request = json.loads(sys.stdin.read(16384))
+        if os.name != "nt":
+            import resource
+
+            max_file = min(request["budget"], max(60 * MB, request["limit"] * 3))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (max_file, max_file))
+        print(json.dumps(process(request, work, Config())), flush=True)
+    except Failure as exc:
+        print(json.dumps({"error": exc.code.value}), flush=True)
+    except requests.Timeout:
+        print(json.dumps({"error": Code.TIMEOUT.value}), flush=True)
+    except requests.RequestException:
+        print(json.dumps({"error": Code.NETWORK.value}), flush=True)
+    except OSError as exc:
+        print(json.dumps({"error": (Code.DISK if exc.errno == 28 else Code.PROCESS).value}), flush=True)
+    except Exception as exc:
+        print(json.dumps({"error": extract_failure(str(exc)).code.value}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

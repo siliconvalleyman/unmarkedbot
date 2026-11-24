@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unmarked-robot"
+version = "1.0.0"
+requires-python = ">=3.12"
+dependencies = [
+    "aiogram==3.34.0",
+    "SQLAlchemy>=2.0.45,<2.1",
+    "alembic>=1.17,<2",
+    "asyncpg>=0.30,<1",
+    "redis>=6.4,<9",
+    "yt-dlp[default]>=2026.9,<2027",
+    "gallery-dl>=1.30,<2",
+    "Pillow>=12,<14",
+    "pydantic-settings>=2.10,<3",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8,<10",
+    "pytest-asyncio>=1,<2",
+    "ruff>=0.14,<1",
+    "mypy>=1.18,<3",
+]
+
+[tool.setuptools.packages.find]
+include = ["unmarked*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = ["integration: requires isolated PostgreSQL and Redis", "live: requires explicit live media URLs"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 110
+extend-exclude = [".deps"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.mypy]
+python_version = "3.12"
+platform = "linux"
+plugins = ["pydantic.mypy"]
+check_untyped_defs = true
+warn_unused_ignores = true
+ignore_missing_imports = true

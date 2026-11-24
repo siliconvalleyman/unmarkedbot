@@ -1,0 +1,198 @@
+import json
+import shutil
+import subprocess
+import warnings
+from pathlib import Path
+
+from PIL import Image, ImageOps
+
+from unmarked.errors import Code, Failure
+
+LOCAL_PROTOCOLS = "file"
+LOCAL_FORMATS = "mov,matroska,webm,mp3,aac,ogg,wav,flac,mpegts,avi,mpeg,asf,flv"
+FFMPEG = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-filter_threads", "2"]
+Image.MAX_IMAGE_PIXELS = 40_000_000
+
+
+def execute(args: list[str]) -> bytes:
+    try:
+        return subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise Failure(Code.PROCESS) from exc
+
+
+def probe(path: Path) -> dict:
+    data = execute(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            LOCAL_PROTOCOLS,
+            "-format_whitelist",
+            LOCAL_FORMATS,
+            "-show_streams",
+            "-show_format",
+            "-of",
+            "json",
+            str(path),
+        ]
+    )
+    return json.loads(data)
+
+
+def image_file(source: Path, output: Path, maximum: int = 2560, budget: int = 9_000_000) -> dict:
+    try:
+        with warnings.catch_warnings(), Image.open(source) as original:
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            if (
+                original.format == "JPEG"
+                and original.mode == "RGB"
+                and not original.getexif()
+                and max(original.size) <= maximum
+                and source.stat().st_size <= budget
+            ):
+                original.verify()
+                shutil.copyfile(source, output)
+                return {"width": original.width, "height": original.height}
+            photo = ImageOps.exif_transpose(original).convert("RGB")
+            photo.thumbnail((maximum, maximum))
+            for quality in (92, 83, 72, 60):
+                photo.save(output, "JPEG", quality=quality, optimize=True)
+                if output.stat().st_size <= budget:
+                    return {"width": photo.width, "height": photo.height}
+    except (OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise Failure(Code.PROCESS) from exc
+    raise Failure(Code.SIZE)
+
+
+def audio_file(source: Path, output: Path, kind: str) -> None:
+    streams = probe(source)["streams"]
+    audio = next((item for item in streams if item["codec_type"] == "audio"), None)
+    if audio is None:
+        raise Failure(Code.FORMAT)
+    if kind == "m4a":
+        codec = ["-c:a", "copy"] if audio["codec_name"] == "aac" else ["-c:a", "aac", "-b:a", "160k"]
+    else:
+        codec = ["-c:a", "copy"] if audio["codec_name"] == "mp3" else ["-c:a", "libmp3lame", "-b:a", "192k"]
+    execute(
+        [
+            *FFMPEG,
+            "-protocol_whitelist",
+            LOCAL_PROTOCOLS,
+            "-format_whitelist",
+            LOCAL_FORMATS,
+            "-i",
+            str(source),
+            "-map",
+            "0:a:0",
+            *codec,
+            "-map_metadata",
+            "-1",
+            str(output),
+        ]
+    )
+
+
+def video_file(source: Path, audio: Path | None, output: Path, limit: int, optimize: bool) -> dict:
+    details = probe(source)
+    streams = details.get("streams", [])
+    video = next((item for item in streams if item["codec_type"] == "video"), None)
+    if video is None:
+        raise Failure(Code.FORMAT)
+    audio_streams = probe(audio)["streams"] if audio else streams
+    track = next((item for item in audio_streams if item["codec_type"] == "audio"), None)
+    paths = ["-protocol_whitelist", LOCAL_PROTOCOLS, "-format_whitelist", LOCAL_FORMATS, "-i", str(source)]
+    if audio:
+        paths += [
+            "-protocol_whitelist",
+            LOCAL_PROTOCOLS,
+            "-format_whitelist",
+            LOCAL_FORMATS,
+            "-i",
+            str(audio),
+        ]
+    mapping = ["-map", "0:v:0", "-map", "1:a:0?" if audio else "0:a:0?"]
+    duration = float(details.get("format", {}).get("duration") or 0)
+    can_copy = video["codec_name"] == "h264" and video.get("pix_fmt") in ("yuv420p", "yuvj420p")
+    video_codec = ["-c:v", "copy"] if can_copy else h264()
+    audio_codec = (
+        ["-c:a", "copy"] if track and track["codec_name"] == "aac" else ["-c:a", "aac", "-b:a", "128k"]
+    )
+    common = [*FFMPEG, *paths, *mapping, "-map_metadata", "-1", "-movflags", "+faststart"]
+    execute([*common, *video_codec, *audio_codec, str(output)])
+    if output.stat().st_size > limit and optimize and duration > 0:
+        video_rate = int(limit * 8 * 0.93 / duration) - 100_000
+        if video_rate > 90_000:
+            execute(
+                [
+                    *common,
+                    *h264(quality=False),
+                    "-b:v",
+                    str(video_rate),
+                    "-maxrate",
+                    str(video_rate),
+                    "-bufsize",
+                    str(video_rate * 2),
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "96k",
+                    str(output),
+                ]
+            )
+    if output.stat().st_size > limit:
+        raise Failure(Code.SIZE)
+    streams = probe(output)["streams"]
+    video = next(item for item in streams if item["codec_type"] == "video")
+    rotation = next(
+        (entry.get("rotation", 0) for entry in video.get("side_data_list", []) if "rotation" in entry), 0
+    )
+    width, height = video.get("width", 0), video.get("height", 0)
+    if rotation % 180:
+        width, height = height, width
+    return {"width": width, "height": height, "duration": int(duration), "has_audio": track is not None}
+
+
+def h264(quality: bool = True) -> list[str]:
+    return [
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-preset",
+        "veryfast",
+        *(["-crf", "20"] if quality else []),
+        "-pix_fmt",
+        "yuv420p",
+        "-vf",
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+    ]
+
+
+def thumbnail(source: Path, folder: Path, index: int) -> str | None:
+    raw = folder / f"frame-{index}.jpg"
+    output = folder / f"thumb-{index}.jpg"
+    try:
+        execute(
+            [
+                *FFMPEG,
+                "-protocol_whitelist",
+                LOCAL_PROTOCOLS,
+                "-format_whitelist",
+                LOCAL_FORMATS,
+                "-i",
+                str(source),
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=320:320:force_original_aspect_ratio=decrease",
+                str(raw),
+            ]
+        )
+        image_file(raw, output, 320, 190_000)
+        return output.name
+    except Failure:
+        return None
+    finally:
+        raw.unlink(missing_ok=True)
