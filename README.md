@@ -125,3 +125,33 @@ A live pass applies only to the URL and deployment tested. Provider authenticati
 The live processor retrieved an [MDN sample video](https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4) and [photo](https://interactive-examples.mdn.mozilla.net/media/cc0-images/surfer-240-200.jpg). For YouTube, it listed real choices and downloaded both video and M4A from the [Big Buck Bunny trailer](https://www.youtube.com/watch?v=GJVwbyAY4Sk), by the Blender Foundation under [CC BY 3.0](https://peach.blender.org/about/). The Vimeo extractor reported that its web client required sign-in for the [Blender fixture](https://vimeo.com/1084537). The other platform adapters still need authorized provider fixtures.
 
 PostgreSQL, Redis, FFmpeg, and FFprobe ran locally for the automated integration suite. Compose validated its service definitions. The Windows test host lacked a Docker daemon, and GitHub Actions reported a startup failure before it ran the Linux build. Live Telegram command handling, delivery and file reuse, Stars checkout, and refunds still need your test bot token, a private Telegram chat, and Telegram’s Stars test environment.
+
+## Performance benchmark
+
+The comparison uses the pre-optimization revision `fc6f42f` and the optimization revision `d39a7b6`. Both ran on the same Windows host with Python 3.12, PostgreSQL 17.12, and Redis 8.10.2. Each case sends a simultaneous burst through Aiogram with 48 harness ingress slots, real PostgreSQL and Redis, and local fixtures for Telegram and the processor. Fixtures add 3 ms per Telegram request and 35 ms per processor request. The optimized run raised media pacing to 1,000/s to measure application capacity. The production default is 25/s. Cold cases used distinct, previously unseen links. Warm cases repeated those links from new accounts.
+
+| Users | Cold acknowledgement P95 | Warm acknowledgement P95 | Cold delivery P95 | Warm delivery P95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 10 | 291 → 249 ms | 195 → 146 ms | 0.75 → 0.57 s | 0.53 → 0.26 s |
+| 50 | 764 → 493 ms | 701 → 333 ms | 3.03 → 1.89 s | 2.23 → 1.10 s |
+| 100 | 1.49 → 1.09 s | 1.40 → 1.36 s | 5.53 → 3.41 s | 4.21 → 2.41 s |
+| 500 | 8.32 → 6.58 s | 7.65 → 6.12 s | 29.80 → 18.93 s | 19.37 → 9.84 s |
+
+- At 500 users, warm delivery P50 fell from 14.02 to 7.93 s and P99 from 19.85 to 10.00 s. Warm throughput rose from 24.9 to 48.6 jobs/s. SQL statements fell from 16,146 to 4,545 and Python process CPU time from 20.03 to 10.34 s. Peak working set rose from 230.7 to 233.4 MB. Cold throughput rose from 16.1 to 25.4 jobs/s with the same three processing slots.
+- For 100 simultaneous requests for one link, delivery P95 fell from 10.13 to 2.15 s. Each revision performed one processor request and one upload, then reused the Telegram file ID for the other 99 sends. The optimized worker removed distributed locks from valid cache hits and reserved processing slots for misses.
+- A local HLS test with 12 fragments and 40 ms response delay per fragment moved the same payload at 0.498 MB/s with one fragment in flight and 1.474 MB/s with three. The payload hashes matched. A separate lossless MP4 test reduced median remux-plus-thumbnail time from 196 to 160 ms and cut FFprobe invocations from two to one.
+- A live Blender trailer fixture produced the format menu, video, and M4A. M4A reused the inspection without a second metadata extraction. The video fell back to fresh metadata. The live MDN photo smoke test also passed. These fixtures establish correctness for the tested paths. Provider-wide request savings and real Telegram throughput remain unmeasured.
+
+The audit found redundant account, access, quota, and delivery writes, locks on hot cache hits, repeated format inspection, and a second probe after a lossless remux. The update path now bounds per-chat concurrency and queue admission. Redis caches validated file IDs and public menu data. Processor-only snapshots hold short-lived transport data for eligible anonymous selections. Existing access and quota checks still run for delivery. An exact source must have a recent anonymous check before a file ID can be reused. Provider access changes can take up to the configured cache check interval to appear.
+
+The 300 ms acknowledgement target held at 10 simulated users. Larger bursts still spend time in admission and PostgreSQL, and the warm-cache delivery gain at 500 users was 49%, below the 70–90% target. Use `/admin` → **Queue & server** to check acknowledgement and queue percentiles, cache reuse, platform errors, and processor resources before tuning delivery or processing limits. Size the combined database pools within the PostgreSQL connection budget. Measure the self-hosted Bot API on the deployment host if large uploads dominate. Hardware acceleration has no measured benefit for the stream-copy workload.
+
+To reproduce, start isolated PostgreSQL and Redis services, set the test DSN and Redis DB 15 as above, and apply migrations. The load harness truncates test data and flushes that Redis database. Run the same harness from each revision with PostgreSQL, Redis, and fixture settings held fixed.
+
+```sh
+python -m benchmarks.run --shared
+python -m benchmarks.media
+python -m benchmarks.fragments
+```
+
+Validation included 56 automated tests, migration upgrade and downgrade, Ruff, mypy, and Compose configuration for both profiles.
