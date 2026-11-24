@@ -115,3 +115,9 @@ pytest -m live -ra
 ```
 
 A live pass applies only to the URL and deployment tested. Provider authentication, age restrictions, geographic availability and upstream changes may prevent extraction. For a manual end-to-end check, run `/start`, submit every authorized fixture, choose a long-form format, resubmit a previously uploaded file and check the admin cache hit count. Use Telegram’s dedicated Stars test environment for checkout, renewal and refund verification before offering paid service.
+
+### Verification in this workspace
+
+The live processor retrieved an [MDN sample video](https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4) and [photo](https://interactive-examples.mdn.mozilla.net/media/cc0-images/surfer-240-200.jpg). For YouTube, it listed real choices and downloaded both video and M4A from the [Big Buck Bunny trailer](https://www.youtube.com/watch?v=GJVwbyAY4Sk), by the Blender Foundation under [CC BY 3.0](https://peach.blender.org/about/). The Vimeo extractor reported that its web client required sign-in for the [Blender fixture](https://vimeo.com/1084537). The other platform adapters still need authorized provider fixtures.
+
+PostgreSQL, Redis, FFmpeg, and FFprobe ran locally for the automated integration suite. Compose validated its service definitions. A Docker daemon is required to build and start the containers. Live Telegram command handling, delivery and file reuse, Stars checkout, and refunds still need your test bot token, a private Telegram chat, and Telegram’s Stars test environment.

@@ -18,6 +18,8 @@ from unmarked.urls import ADAPTERS, Mode, http_parts, normalize
 
 
 class Quiet:
+    last_error: str = ""
+
     def debug(self, message):
         pass
 
@@ -25,7 +27,7 @@ class Quiet:
         pass
 
     def error(self, message):
-        pass
+        self.last_error = str(message)
 
 
 def fetch(session, url: str, target: Path, ceiling: int) -> None:
@@ -130,6 +132,7 @@ def process(request: dict, work: Path, config: Config) -> dict:
             "skip_unavailable_fragments": False,
             "progress_hooks": [progress],
             "cachedir": False,
+            "continuedl": False,
             "overwrites": True,
             "default_search": "error",
             "allowed_extractors": ["default", "generic"],
@@ -217,8 +220,8 @@ def download(ydl, entry: dict, mode: str, work: Path, index: int, limit: int) ->
     formats = {str(fmt["format_id"]): fmt for fmt in entry.get("formats") or [entry] if compatible(fmt)}
     last_error = Failure(Code.SIZE)
     for index_option, option in enumerate(options):
-        main = work / f"stream-{index}-a"
-        extra = work / f"stream-{index}-b"
+        main = work / f"stream-{index}-{index_option}-a"
+        extra = work / f"stream-{index}-{index_option}-b"
         try:
             get_stream(ydl, entry, formats, option, main, extra, limit)
             kind = option.key if option.key in ("mp3", "m4a") else "video"
@@ -229,7 +232,7 @@ def download(ydl, entry: dict, mode: str, work: Path, index: int, limit: int) ->
                 work,
                 index,
                 limit,
-                mode == "auto" and index_option == len(options) - 1,
+                mode != "auto" or index_option == len(options) - 1,
             )
         except Failure as exc:
             if exc.code not in (Code.SIZE, Code.PROCESS) or mode != "auto":
@@ -242,7 +245,8 @@ def download(ydl, entry: dict, mode: str, work: Path, index: int, limit: int) ->
 
 
 def get_stream(ydl, entry: dict, formats: dict, option: Choice, main: Path, extra: Path, limit: int) -> None:
-    ydl.params["max_filesize"] = limit * (3 if option.key in ("mp3", "m4a") else 1)
+    source_limit = limit * (3 if option.key in ("mp3", "m4a") else 2)
+    ydl.params["max_filesize"] = source_limit
     for format_id, target in ((option.video, main), (option.audio, extra)):
         if format_id is None:
             continue
@@ -253,8 +257,12 @@ def get_stream(ydl, entry: dict, formats: dict, option: Choice, main: Path, extr
         if not isinstance(url, str):
             raise Failure(Code.FORMAT)
         http_parts(url)
+        ydl.params["logger"].last_error = ""
         ok, _ = ydl.dl(str(target), selected)
         if not ok or not target.is_file() or not target.stat().st_size:
+            detail = ydl.params["logger"].last_error
+            if detail:
+                raise extract_failure(detail)
             raise Failure(Code.SIZE if not ok else Code.UNAVAILABLE)
 
 
@@ -270,7 +278,7 @@ def convert(raw: Path, audio: Path | None, kind: str, work: Path, index: int, li
         details = video_file(raw, audio, output, limit, optimize)
         details["thumbnail"] = thumbnail(output, work, index)
     else:
-        audio_file(raw, output, kind)
+        audio_file(raw, output, kind, limit)
         kind = "audio"
     size = output.stat().st_size
     if not 0 < size <= limit:

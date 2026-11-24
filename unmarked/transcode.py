@@ -66,32 +66,35 @@ def image_file(source: Path, output: Path, maximum: int = 2560, budget: int = 9_
     raise Failure(Code.SIZE)
 
 
-def audio_file(source: Path, output: Path, kind: str) -> None:
-    streams = probe(source)["streams"]
+def audio_file(source: Path, output: Path, kind: str, limit: int) -> None:
+    details = probe(source)
+    streams = details["streams"]
     audio = next((item for item in streams if item["codec_type"] == "audio"), None)
     if audio is None:
         raise Failure(Code.FORMAT)
-    if kind == "m4a":
-        codec = ["-c:a", "copy"] if audio["codec_name"] == "aac" else ["-c:a", "aac", "-b:a", "160k"]
-    else:
-        codec = ["-c:a", "copy"] if audio["codec_name"] == "mp3" else ["-c:a", "libmp3lame", "-b:a", "192k"]
-    execute(
-        [
-            *FFMPEG,
-            "-protocol_whitelist",
-            LOCAL_PROTOCOLS,
-            "-format_whitelist",
-            LOCAL_FORMATS,
-            "-i",
-            str(source),
-            "-map",
-            "0:a:0",
-            *codec,
-            "-map_metadata",
-            "-1",
-            str(output),
-        ]
-    )
+    input_codec, encoder, standard_rate = ("aac", "aac", 160) if kind == "m4a" else ("mp3", "libmp3lame", 192)
+    common = [
+        *FFMPEG,
+        "-protocol_whitelist",
+        LOCAL_PROTOCOLS,
+        "-format_whitelist",
+        LOCAL_FORMATS,
+        "-i",
+        str(source),
+        "-map",
+        "0:a:0",
+        "-map_metadata",
+        "-1",
+    ]
+    if audio["codec_name"] == input_codec:
+        execute([*common, "-c:a", "copy", str(output)])
+        if output.stat().st_size <= limit:
+            return
+    duration = float(details.get("format", {}).get("duration") or 0)
+    bitrate = min(standard_rate, int(limit * 8 * 0.95 / duration / 1000)) if duration else standard_rate
+    if bitrate < 48:
+        raise Failure(Code.SIZE)
+    execute([*common, "-c:a", encoder, "-b:a", f"{bitrate}k", str(output)])
 
 
 def video_file(source: Path, audio: Path | None, output: Path, limit: int, optimize: bool) -> dict:

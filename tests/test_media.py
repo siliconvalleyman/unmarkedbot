@@ -42,5 +42,5 @@ def test_real_transcoding_merge_audio_and_thumbnail(tmp_path):
     assert thumbnail(out, tmp_path, 0) == "thumb-0.jpg"
     for kind, codec in {"mp3": "mp3", "m4a": "aac"}.items():
         audio = tmp_path / f"media-1.{kind}"
-        audio_file(out, audio, kind)
+        audio_file(out, audio, kind, 1_000_000)
         assert probe(audio)["streams"][0]["codec_name"] == codec

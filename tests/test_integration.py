@@ -239,3 +239,48 @@ async def test_worker_reuses_file_id_and_recovers_stale_cache(services, monkeypa
         assert (await db.get_one(History, job1.id)).outcome == "success"
         assert (await db.get_one(History, job2.id)).cache_hit
         assert (await db.get_one(History, job3.id)).outcome == "success"
+
+
+async def test_dispatcher_welcome_referral_and_admin_access(services, monkeypatch):
+    from aiogram import Bot
+    from aiogram.methods import SendMessage
+    from aiogram.types import Update
+
+    from unmarked.bot import dispatcher
+    from unmarked.i18n import tr
+
+    repo, queue = services
+    bot = Bot("123456:local-ci-placeholder")
+    calls = AsyncMock(return_value=None)
+    monkeypatch.setattr(bot.session, "make_request", calls)
+    dp = dispatcher(repo.config, repo, queue, bot)
+    await repo.touch(700, None, "en", None)
+
+    def update(update_id, user, command, code):
+        return Update.model_validate(
+            {
+                "update_id": update_id,
+                "message": {
+                    "message_id": update_id,
+                    "date": int(now().timestamp()),
+                    "text": command,
+                    "chat": {"id": user, "type": "private"},
+                    "from": {"id": user, "is_bot": False, "first_name": "Test", "language_code": code},
+                },
+            },
+            context={"bot": bot},
+        )
+
+    try:
+        await dp.feed_update(bot, update(1, 701, "/start r_700", "uz"))
+        method = calls.call_args.args[1]
+        assert isinstance(method, SendMessage) and method.text == tr("uz", "start")
+        assert await repo.referral_stats(700) == (1, 0)
+        count = calls.await_count
+        await dp.feed_update(bot, update(2, 701, "/admin", "uz"))
+        assert calls.await_count == count
+        await dp.feed_update(bot, update(3, 909, "/admin", "en"))
+        method = calls.call_args.args[1]
+        assert isinstance(method, SendMessage) and method.reply_markup
+    finally:
+        await bot.session.close()
