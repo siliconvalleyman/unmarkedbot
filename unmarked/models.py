@@ -105,6 +105,7 @@ class Alias(Base):
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     media_id: Mapped[str] = mapped_column(String(64))
     expires_at: Mapped[datetime] = mapped_column(TIMESTAMP, index=True)
+    verified_until: Mapped[datetime | None] = mapped_column(TIMESTAMP)
 
 
 class Invoice(Base):

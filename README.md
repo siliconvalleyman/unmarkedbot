@@ -50,6 +50,10 @@ Cloud media uploads are capped at 50 MB and local uploads at 2,000 MB. Photos al
 | `USER_PER_MINUTE`, `PLATFORM_PER_MINUTE` | 8 incoming download requests per user and 60 admissions per platform in 60-second windows. |
 | `MAX_LINKS`, `MAX_ATTACHMENTS` | 5 URLs per message and 10 items per post. |
 | `WORKER_CONCURRENCY`, `PROCESSOR_CONCURRENCY` | 3 simultaneous jobs in each service. Size them to the host and planned worker replicas. |
+| `DELIVERY_CONCURRENCY`, `UPDATE_CONCURRENCY` | Up to 16 resident worker jobs and 16 concurrent Telegram chat handlers. Processing still has a separate limit. |
+| `MAX_QUEUED_JOBS`, `DATABASE_POOL_SIZE`, `DATABASE_POOL_OVERFLOW` | 4,096 queued admissions and a pool of 8 plus 4 overflow connections per bot or worker process. |
+| `FRAGMENT_CONCURRENCY`, `PROCESSOR_BANDWIDTH_MBPS` | Up to 3 concurrent native media fragments. An optional download bandwidth budget per processor service. Zero leaves bandwidth unrestricted by the application. |
+| `CACHE_ACCESS_SECONDS`, `MEDIA_SENDS_PER_SECOND` | 300 seconds before a source must be checked again and 25 media sends per second across workers for a bot token. |
 | `DOWNLOAD_TIMEOUT`, `TELEGRAM_TIMEOUT`, `MAX_ATTEMPTS` | 360 and 180 seconds, with up to 3 attempts on retryable failures. |
 | `MENU_MINUTES`, `RETENTION_DAYS`, `CACHE_DAYS` | 20 minutes for format menus, 30 days for task history, 30 days for files and aliases. |
 | `DISK_RESERVE_MB`, `SPOOL_BUDGET_MB` | 512 MB free-space reserve and 8,192 MB processing budget. Each processor slot receives a share of the budget. |

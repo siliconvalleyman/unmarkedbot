@@ -1,6 +1,9 @@
 import json
 import os
 import sys
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -16,6 +19,19 @@ from unmarked.repository import digest
 from unmarked.transcode import audio_file, image_file, thumbnail, video_file
 from unmarked.urls import ADAPTERS, Mode, http_parts, normalize
 
+TIMINGS: ContextVar[dict[str, float] | None] = ContextVar("timings", default=None)
+BANDWIDTH: ContextVar[int] = ContextVar("bandwidth", default=0)
+
+
+@contextmanager
+def phase(name):
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        if (timings := TIMINGS.get()) is not None:
+            timings[name] = timings.get(name, 0) + time.perf_counter() - start
+
 
 class Quiet:
     last_error: str = ""
@@ -30,6 +46,7 @@ class Quiet:
         self.last_error = str(message)
 
 
+@phase("download")
 def fetch(session, url: str, target: Path, ceiling: int) -> None:
     http_parts(url)
     with session.get(url, stream=True, timeout=(10, 20)) as response:
@@ -47,11 +64,15 @@ def fetch(session, url: str, target: Path, ceiling: int) -> None:
             raise Failure(Code.SIZE)
         with target.open("wb") as output:
             count = 0
-            for chunk in response.iter_content(65536):
+            rate = BANDWIDTH.get()
+            started = time.monotonic()
+            for chunk in response.iter_content(262144):
                 count += len(chunk)
                 if count > ceiling:
                     raise Failure(Code.SIZE)
                 output.write(chunk)
+                if rate and (pause := count / rate - (time.monotonic() - started)) > 0:
+                    time.sleep(pause)
 
 
 def process(request: dict, work: Path, config: Config) -> dict:
@@ -59,7 +80,8 @@ def process(request: dict, work: Path, config: Config) -> dict:
     mode, limit = request["output"], request["limit"]
     budget = request["budget"]
     with anonymous_http(config.proxy_url) as session:
-        link = resolve_link(source, session, config.extra_hosts)
+        with phase("metadata"):
+            link = resolve_link(source, session, config.extra_hosts)
         if mode == "inspect" and link.mode != Mode.FORMATS:
             raise Failure(Code.FORMAT)
         media_id = digest(link.platform, link.url)
@@ -79,11 +101,12 @@ def process(request: dict, work: Path, config: Config) -> dict:
                 return {"media_id": media_id, "files": [convert(raw, None, kind, work, 0, limit, True)]}
         gallery = []
         if mode in ("auto", "mp3") and adapter and adapter.gallery:
-            gallery = (
-                threads_items(link, session, config.max_attachments)
-                if link.platform == "threads"
-                else gallery_items(link, config.proxy_url, config.max_attachments)
-            )
+            with phase("metadata"):
+                gallery = (
+                    threads_items(link, session, config.max_attachments)
+                    if link.platform == "threads"
+                    else gallery_items(link, config.proxy_url, config.max_attachments)
+                )
         if gallery and mode == "auto" and (len(gallery) > 1 or gallery[0].kind == "photo"):
             attachments = []
             for index, item in enumerate(gallery):
@@ -102,14 +125,19 @@ def process(request: dict, work: Path, config: Config) -> dict:
             fetch(session, video.url, raw, min(limit * 3, budget // 2))
             return {"media_id": media_id, "files": [convert(raw, None, mode, work, 0, limit, False)]}
 
+        last_progress = 0.0
+
         def progress(event):
+            nonlocal last_progress
             if event.get("status") != "downloading":
                 return
             total = event.get("total_bytes") or event.get("total_bytes_estimate")
             downloaded = event.get("downloaded_bytes", 0)
             if downloaded > min(budget // 2, limit * 3):
                 raise Failure(Code.SIZE)
-            if total:
+            timestamp = time.monotonic()
+            if total and timestamp - last_progress >= 0.5:
+                last_progress = timestamp
                 temp = work / "progress.tmp"
                 temp.write_text(str(max(0, min(99, int(100 * downloaded / total)))), encoding="ascii")
                 temp.replace(work / "progress")
@@ -127,6 +155,9 @@ def process(request: dict, work: Path, config: Config) -> dict:
             "fragment_retries": 0,
             "extractor_retries": 0,
             "hls_prefer_native": True,
+            "concurrent_fragment_downloads": request.get("fragments", 1),
+            "buffersize": 64 * 1024,
+            "unmarked_job_rate": request.get("rate") or 0,
             "ffmpeg_location": str(work / "no-external-downloader"),
             "enable_file_urls": False,
             "skip_unavailable_fragments": False,
@@ -139,7 +170,18 @@ def process(request: dict, work: Path, config: Config) -> dict:
         }
         try:
             with YoutubeDL(params) as downloader:
-                info = downloader.extract_info(link.url, download=False)
+                saved = request.get("snapshot")
+                if saved and saved.get("limit") == limit and mode in saved.get("modes", ()):
+                    try:
+                        return {
+                            "media_id": saved["media_id"],
+                            "files": [download(downloader, saved["entry"], mode, work, 0, limit)],
+                        }
+                    except (Failure, DownloadError, ExtractorError):
+                        # Signed transport URLs may expire or be withdrawn before the menu does.
+                        pass
+                with phase("metadata"):
+                    info = downloader.extract_info(link.url, download=False)
                 if not info or info.get("is_live"):
                     raise Failure(Code.UNAVAILABLE)
                 entries = [entry for entry in info.get("entries", [info]) if entry][: config.max_attachments]
@@ -157,12 +199,16 @@ def process(request: dict, work: Path, config: Config) -> dict:
                         raise Failure(Code.RESTRICTED)
                 extractor = str(info.get("extractor_key") or info.get("extractor") or "")
                 identifier = info.get("id")
-                if identifier and extractor.lower() != "generic":
+                public = all(item.get("availability") in (None, "public") for item in [info, *entries])
+                if identifier and extractor.lower() != "generic" and public:
                     media_id = digest(link.platform, extractor.lower(), str(identifier))
                 if mode == "inspect":
                     if len(entries) != 1:
                         raise Failure(Code.FORMAT)
-                    return inspect(entries[0], media_id, limit, work, session)
+                    result = inspect(entries[0], media_id, limit, work, session)
+                    if public and (saved := snapshot(entries[0], media_id, limit)):
+                        result["_snapshot"] = saved
+                    return result
                 files = []
                 for index, entry in enumerate(entries):
                     if sum(path.stat().st_size for path in work.iterdir()) + limit > budget:
@@ -209,6 +255,58 @@ def inspect(info: dict, media_id: str, limit: int, work: Path, session) -> dict:
     }
 
 
+def snapshot(info: dict, media_id: str, limit: int) -> dict | None:
+    formats = {str(fmt["format_id"]): fmt for fmt in info.get("formats", []) if compatible(fmt)}
+    selected: dict[str, dict] = {}
+    modes = []
+    transport_fields = {
+        "format_id",
+        "url",
+        "protocol",
+        "ext",
+        "vcodec",
+        "acodec",
+        "height",
+        "width",
+        "fps",
+        "filesize",
+        "filesize_approx",
+        "tbr",
+        "abr",
+    }
+    for choice in choices(info, limit, interactive=False):
+        ids = [key for key in (choice.video, choice.audio) if key]
+        parts = [formats.get(key) for key in ids]
+        if not parts or any(
+            not fmt
+            or fmt.get("protocol") not in ("https", "http")
+            or any(name.lower() in ("authorization", "cookie") for name in fmt.get("http_headers", {}))
+            for fmt in parts
+        ):
+            continue
+        modes.append(choice.key)
+        for key in ids:
+            fmt = formats[key]
+            selected[key] = {name: fmt[name] for name in transport_fields if name in fmt}
+            selected[key]["http_headers"] = {
+                name: value
+                for name, value in fmt.get("http_headers", {}).items()
+                if name.lower() in ("user-agent", "referer", "origin", "accept", "accept-language")
+            }
+    if not modes:
+        return None
+    return {
+        "entry": {
+            "id": str(info.get("id", "")),
+            "duration": info.get("duration"),
+            "formats": list(selected.values()),
+        },
+        "modes": modes,
+        "media_id": media_id,
+        "limit": limit,
+    }
+
+
 def download(ydl, entry: dict, mode: str, work: Path, index: int, limit: int) -> dict:
     options = choices(entry, limit, interactive=False)
     if mode != "auto":
@@ -244,6 +342,7 @@ def download(ydl, entry: dict, mode: str, work: Path, index: int, limit: int) ->
     raise last_error
 
 
+@phase("download")
 def get_stream(ydl, entry: dict, formats: dict, option: Choice, main: Path, extra: Path, limit: int) -> None:
     source_limit = limit * (3 if option.key in ("mp3", "m4a") else 2)
     ydl.params["max_filesize"] = source_limit
@@ -253,6 +352,17 @@ def get_stream(ydl, entry: dict, formats: dict, option: Choice, main: Path, extr
         selected = {**entry, **formats[format_id]}
         selected.pop("requested_formats", None)
         selected.pop("requested_downloads", None)
+        rate = ydl.params.get("unmarked_job_rate", 0)
+        fragments = (
+            ydl.params["concurrent_fragment_downloads"]
+            if selected.get("protocol")
+            in (
+                "m3u8_native",
+                "http_dash_segments",
+            )
+            else 1
+        )
+        ydl.params["ratelimit"] = max(1, rate // fragments) if rate else None
         url = selected.get("url")
         if not isinstance(url, str):
             raise Failure(Code.FORMAT)
@@ -266,6 +376,7 @@ def get_stream(ydl, entry: dict, formats: dict, option: Choice, main: Path, extr
             raise Failure(Code.SIZE if not ok else Code.UNAVAILABLE)
 
 
+@phase("processing")
 def convert(raw: Path, audio: Path | None, kind: str, work: Path, index: int, limit: int, optimize: bool):
     ext = {"photo": "jpg", "video": "mp4"}.get(kind, kind)
     output = work / f"media-{index}.{ext}"
@@ -288,24 +399,28 @@ def convert(raw: Path, audio: Path | None, kind: str, work: Path, index: int, li
 
 def main():
     work = Path.cwd()
+    timings: dict[str, float] = {}
+    TIMINGS.set(timings)
     try:
-        request = json.loads(sys.stdin.read(16384))
+        request = json.loads(sys.stdin.read(32768))
+        BANDWIDTH.set(request.get("rate", 0))
         if os.name != "nt":
             import resource
 
             max_file = min(request["budget"], max(60 * MB, request["limit"] * 3))
             resource.setrlimit(resource.RLIMIT_FSIZE, (max_file, max_file))
-        print(json.dumps(process(request, work, Config())), flush=True)
+        result = process(request, work, Config())
     except Failure as exc:
-        print(json.dumps({"error": exc.code.value}), flush=True)
+        result = {"error": exc.code.value}
     except requests.Timeout:
-        print(json.dumps({"error": Code.TIMEOUT.value}), flush=True)
+        result = {"error": Code.TIMEOUT.value}
     except requests.RequestException:
-        print(json.dumps({"error": Code.NETWORK.value}), flush=True)
+        result = {"error": Code.NETWORK.value}
     except OSError as exc:
-        print(json.dumps({"error": (Code.DISK if exc.errno == 28 else Code.PROCESS).value}), flush=True)
+        result = {"error": (Code.DISK if exc.errno == 28 else Code.PROCESS).value}
     except Exception as exc:
-        print(json.dumps({"error": extract_failure(str(exc)).code.value}), flush=True)
+        result = {"error": extract_failure(str(exc)).code.value}
+    print(json.dumps({**result, "timings": timings}), flush=True)
 
 
 if __name__ == "__main__":

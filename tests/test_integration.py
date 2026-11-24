@@ -284,3 +284,38 @@ async def test_dispatcher_welcome_referral_and_admin_access(services, monkeypatc
         assert isinstance(method, SendMessage) and method.reply_markup
     finally:
         await bot.session.close()
+
+
+async def test_admission_and_cache_require_a_recent_check_for_the_same_source(services):
+    from unmarked.delivery_cache import DeliveryCache
+    from unmarked.models import Alias
+    from unmarked.repository import digest
+
+    repo, queue = services
+    async with queue.admission(1):
+        with pytest.raises(Failure) as denied:
+            async with queue.admission(1):
+                pass
+        assert denied.value.code == Code.RATE
+    async with queue.admission(1):
+        await queue.publish("queued-fixture", False)
+    with pytest.raises(Failure):
+        async with queue.admission(1):
+            pass
+    assert await queue.next(True) == "queued-fixture"
+    await repo.touch(711, None, "en", None)
+    job = await repo.submit(711, normalize(SHORT), None)
+    cache = DeliveryCache(queue.redis, repo)
+    files = [{"id": "telegram-file", "kind": "video", "size": 700}]
+    await repo.store_cache(cache.file_key(job, "id"), files)
+    assert not await cache.lookup(job)
+    await repo.remember_media(job.url, "id")
+    assert await cache.lookup(job) == ("id", files)
+    await repo.touch(712, None, "en", None)
+    under_review = await repo.submit(712, normalize(OTHER), None)
+    assert not await cache.lookup(under_review)
+    await queue.redis.delete(cache.request_key(job))
+    async with repo.sessions.begin() as db:
+        row = await db.get_one(Alias, digest(job.url))
+        row.verified_until = now() - timedelta(seconds=1)
+    assert not await cache.lookup(job)

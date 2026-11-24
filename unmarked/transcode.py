@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import warnings
@@ -10,7 +11,8 @@ from unmarked.errors import Code, Failure
 
 LOCAL_PROTOCOLS = "file"
 LOCAL_FORMATS = "mov,matroska,webm,mp3,aac,ogg,wav,flac,mpegts,avi,mpeg,asf,flv"
-FFMPEG = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-filter_threads", "2"]
+THREADS = str(max(1, min(4, int(os.getenv("UNMARKED_FFMPEG_THREADS", "2")))))
+FFMPEG = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-filter_threads", THREADS]
 Image.MAX_IMAGE_PIXELS = 40_000_000
 
 
@@ -124,9 +126,11 @@ def video_file(source: Path, audio: Path | None, output: Path, limit: int, optim
     )
     common = [*FFMPEG, *paths, *mapping, "-map_metadata", "-1", "-movflags", "+faststart"]
     execute([*common, *video_codec, *audio_codec, str(output)])
+    encoded = not can_copy
     if output.stat().st_size > limit and optimize and duration > 0:
         video_rate = int(limit * 8 * 0.93 / duration) - 100_000
         if video_rate > 90_000:
+            encoded = True
             execute(
                 [
                     *common,
@@ -146,8 +150,8 @@ def video_file(source: Path, audio: Path | None, output: Path, limit: int, optim
             )
     if output.stat().st_size > limit:
         raise Failure(Code.SIZE)
-    streams = probe(output)["streams"]
-    video = next(item for item in streams if item["codec_type"] == "video")
+    if encoded:
+        video = next(item for item in probe(output)["streams"] if item["codec_type"] == "video")
     rotation = next(
         (entry.get("rotation", 0) for entry in video.get("side_data_list", []) if "rotation" in entry), 0
     )
@@ -162,7 +166,7 @@ def h264(quality: bool = True) -> list[str]:
         "-c:v",
         "libx264",
         "-threads",
-        "2",
+        THREADS,
         "-preset",
         "veryfast",
         *(["-crf", "20"] if quality else []),
@@ -190,10 +194,12 @@ def thumbnail(source: Path, folder: Path, index: int) -> str | None:
                 "1",
                 "-vf",
                 "scale=320:320:force_original_aspect_ratio=decrease",
-                str(raw),
+                str(output),
             ]
         )
-        image_file(raw, output, 320, 190_000)
+        if output.stat().st_size > 190_000:
+            output.replace(raw)
+            image_file(raw, output, 320, 190_000)
         return output.name
     except Failure:
         return None

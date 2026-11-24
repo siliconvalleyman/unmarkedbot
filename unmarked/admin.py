@@ -1,18 +1,22 @@
+import asyncio
+import contextlib
+import json
 import re
 import shutil
 from datetime import timedelta
-from pathlib import Path
 
 from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
+from redis.exceptions import RedisError
 from sqlalchemy import distinct, func, select
 
 from unmarked.broadcast import create_draft
 from unmarked.errors import Code, Failure
 from unmarked.i18n import LANGUAGES
+from unmarked.metrics import performance_summary
 from unmarked.models import (
     Advertisement,
     Audit,
@@ -26,6 +30,7 @@ from unmarked.models import (
     User,
 )
 from unmarked.repository import now
+from unmarked.resources import resources
 from unmarked.telegram_io import button, keyboard
 from unmarked.urls import ADAPTERS
 
@@ -155,27 +160,38 @@ async def actions(query: CallbackQuery, state: FSMContext, config, repo, queue, 
         await message.answer(await statistics(repo))
     elif action == "server":
         async with repo.sessions() as db:
-            jobs = dict((await db.execute(select(Job.state, func.count()).group_by(Job.state))).all())
+            jobs = dict(
+                (
+                    await db.execute(
+                        select(Job.state, func.count())
+                        .where(Job.state.in_(("queued", "running", "waiting")))
+                        .group_by(Job.state)
+                    )
+                ).all()
+            )
             latest = await db.scalar(select(Broadcast).order_by(Broadcast.created_at.desc()).limit(1))
         free, premium = await queue.counts()
-        path = config.spool if config.spool.exists() else "."
-        disk = shutil.disk_usage(path)
+        disk, usage = await asyncio.gather(
+            asyncio.to_thread(lambda: shutil.disk_usage(config.spool if config.spool.exists() else ".")),
+            asyncio.to_thread(resources),
+        )
         text = (
             f"Queued FREE {free} · PREMIUM {premium}\nRunning {jobs.get('running', 0)} · "
             f"Awaiting selection {jobs.get('waiting', 0)}\nDisk free {disk.free // 10**6} MB of {disk.total // 10**6} MB"
         )
-        try:
-            memory_mb = int(Path("/sys/fs/cgroup/memory.current").read_text()) // 10**6
-            cpu_seconds = next(
-                int(line.split()[1]) // 10**6
-                for line in Path("/sys/fs/cgroup/cpu.stat").read_text().splitlines()
-                if line.startswith("usage_usec ")
-            )
-            text += f"\nBot container memory {memory_mb} MB · CPU time {cpu_seconds}s"
-        except (OSError, ValueError, StopIteration):
-            pass
+        if usage.memory is not None and usage.cpu_usec is not None:
+            text += f"\nBot container memory {usage.memory // 10**6} MB · CPU time {usage.cpu_usec // 10**6}s"
         if latest:
             text += f"\nBroadcast {latest.state} · Delivered {latest.delivered} · Failed {latest.failed}"
+        with contextlib.suppress(RedisError, OSError, TimeoutError):
+            async with asyncio.timeout(1):
+                if performance := await performance_summary(queue.redis):
+                    text += "\n\n" + performance
+                if sample := await queue.redis.get("unmarked:metrics:processor"):
+                    media = json.loads(sample)
+                    text += f"\nMedia processor {media['active']}/{media['slots']} active"
+                    if media.get("memory") is not None and media.get("cpu_usec") is not None:
+                        text += f" · {media['memory'] // 10**6} MB · CPU time {media['cpu_usec'] // 10**6}s"
         await message.answer(text)
     elif action == "errors":
         async with repo.sessions() as db:

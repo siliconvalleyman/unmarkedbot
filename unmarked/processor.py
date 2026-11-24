@@ -7,12 +7,15 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
+from collections import OrderedDict
 from pathlib import Path
 
 from aiohttp import web
 
 from unmarked.config import MB, Config
 from unmarked.errors import Code, Failure
+from unmarked.resources import Resources, headroom, resources
 from unmarked.urls import normalize
 
 ID = re.compile(r"^[0-9a-f]{32}$")
@@ -52,6 +55,7 @@ async def run_child(request: dict, path: Path, config: Config) -> dict:
         "PROXY_URL": config.proxy_url,
         "MAX_ATTACHMENTS": str(config.max_attachments),
         "GENERIC_HOSTS": config.generic_hosts,
+        "UNMARKED_FFMPEG_THREADS": str(request.get("threads", 2)),
     }
     p = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -108,31 +112,75 @@ def make_app(config: Config) -> web.Application:
     spool.mkdir(exist_ok=True, parents=True)
     capacity = asyncio.Semaphore(config.processor_concurrency)
     active: set[Path] = set()
+    snapshots: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+    sample: Resources | None = None
+    slot_limit = config.processor_concurrency
 
     async def process(req):
+        nonlocal sample, slot_limit
         path = work_path(spool, req.match_info["attempt"])
         data = await req.json()
         limit = data.get("limit")
         if type(limit) is not int or not MB <= limit <= 2000 * MB or data.get("output") not in OUTPUTS:
             raise web.HTTPBadRequest()
         try:
-            normalize(data.get("url", ""), config.extra_hosts)
+            link = normalize(data.get("url", ""), config.extra_hosts)
         except (Failure, AttributeError) as exc:
             raise web.HTTPBadRequest() from exc
-        if capacity.locked():
+        if sample is None or time.monotonic() - sample.sampled_at > 2:
+            current = await asyncio.to_thread(resources)
+            slot_limit = headroom(
+                sample,
+                current,
+                config.processor_concurrency,
+                len(active),
+                config.processor_bandwidth_mbps * 125_000,
+            )
+            sample = current
+        if capacity.locked() or len(active) >= slot_limit:
             return web.json_response({"error": Code.RATE.value})
         async with capacity:
             budget = config.spool_budget_mb * MB // config.processor_concurrency
-            if shutil.disk_usage(spool).free < config.disk_reserve_mb * MB + budget or limit * 3 > budget:
+            disk = await asyncio.to_thread(shutil.disk_usage, spool)
+            if disk.free < config.disk_reserve_mb * MB + budget or limit * 3 > budget:
                 return web.json_response({"error": Code.DISK.value})
+            if len(active) >= slot_limit:
+                return web.json_response({"error": Code.RATE.value})
             try:
                 path.mkdir(mode=0o750)
             except FileExistsError as exc:
                 raise web.HTTPConflict() from exc
             active.add(path)
             try:
-                payload = {"limit": limit, "output": data["output"], "url": data["url"], "budget": budget}
-                return web.json_response(await run_child(payload, path, config))
+                rate = config.processor_bandwidth_mbps * 125_000 // config.processor_concurrency
+                threads = max(1, min(4, int(sample.cores / max(1, slot_limit))))
+                fragments = (
+                    min(config.fragment_concurrency, max(1, rate // MB))
+                    if rate
+                    else config.fragment_concurrency
+                )
+                payload: dict = {
+                    "limit": limit,
+                    "output": data["output"],
+                    "url": link.url,
+                    "budget": budget,
+                    "threads": threads,
+                    "fragments": fragments,
+                    "rate": rate,
+                }
+                if data["output"] not in ("inspect", "auto"):
+                    item = snapshots.pop(link.url, None)
+                    if item and item[0] > time.monotonic():
+                        snapshots[link.url] = item
+                        payload["snapshot"] = item[1]
+                result = await run_child(payload, path, config)
+                if snapshot := result.pop("_snapshot", None):
+                    if isinstance(snapshot, dict) and len(json.dumps(snapshot)) <= 12_000:
+                        snapshots[link.url] = (time.monotonic() + 90, snapshot)
+                        snapshots.move_to_end(link.url)
+                        while len(snapshots) > 192:
+                            snapshots.popitem(last=False)
+                return web.json_response(result)
             except (OSError, ValueError):
                 return web.json_response({"error": Code.PROCESS.value})
             finally:
@@ -146,10 +194,11 @@ def make_app(config: Config) -> web.Application:
 
     async def reap(application):
         async def loop():
-            import time
-
             while True:
                 await asyncio.sleep(60)
+                for url, entry in list(snapshots.items()):
+                    if entry[0] <= time.monotonic():
+                        snapshots.pop(url, None)
                 max_age = config.download_timeout + config.telegram_timeout * config.max_attachments + 600
                 for path in spool.iterdir():
                     try:
@@ -172,9 +221,16 @@ def make_app(config: Config) -> web.Application:
     app.cleanup_ctx.append(reap)
 
     async def health(req):
-        available = shutil.disk_usage(spool).free > config.disk_reserve_mb * MB
+        disk = await asyncio.to_thread(shutil.disk_usage, spool)
+        available = disk.free > config.disk_reserve_mb * MB
         return web.json_response(
-            {"active": len(active), "free_bytes": shutil.disk_usage(spool).free},
+            {
+                "active": len(active),
+                "free_bytes": disk.free,
+                "slots": slot_limit,
+                "memory": sample.memory if sample else None,
+                "cpu_usec": sample.cpu_usec if sample else None,
+            },
             status=200 if available else 503,
         )
 

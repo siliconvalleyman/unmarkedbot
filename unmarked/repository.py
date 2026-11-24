@@ -2,7 +2,7 @@ from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from uuid import uuid4
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import JSON, bindparam, case, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -30,6 +30,41 @@ from unmarked.urls import Link, Mode
 ACTIVE = ("queued", "running", "waiting")
 TERMINAL = ("success", "failed", "cancelled")
 
+TOUCH_ACCOUNT = text("""
+WITH account AS (
+    INSERT INTO users (id, username) VALUES (:id, :username)
+    ON CONFLICT (id) DO UPDATE SET username = EXCLUDED.username, active_at = now()
+    WHERE users.username IS DISTINCT FROM EXCLUDED.username
+       OR users.active_at < now() - interval '30 seconds'
+    RETURNING id
+), preference AS (
+    INSERT INTO user_settings (user_id, language, manual)
+    SELECT :id, :language, false FROM (SELECT count(*) FROM account) AS ready
+    ON CONFLICT (user_id) DO UPDATE SET language = EXCLUDED.language
+    WHERE NOT user_settings.manual AND user_settings.language IS DISTINCT FROM EXCLUDED.language
+    RETURNING language
+)
+SELECT coalesce((SELECT language FROM preference),
+                (SELECT language FROM user_settings WHERE user_id = :id), :language)
+""")
+
+FINISH_CACHED = text("""
+WITH finished AS (
+    UPDATE download_jobs
+    SET state = 'success', lease_owner = NULL, lease_until = NULL, finished_at = now(),
+        url = '', metadata_json = 'null', delivered = :delivered
+    WHERE id = :id AND state = 'running' AND lease_owner = :owner
+    RETURNING id, user_id, platform
+), logged AS (
+    INSERT INTO download_history (job_id, user_id, platform, outcome, cache_hit)
+    SELECT id, user_id, platform, 'success', true FROM finished
+)
+SELECT user_id, (SELECT rewarded_at IS NULL FROM referrals WHERE invited_id = user_id) AS needs_reward,
+       (SELECT ads.text FROM advertisements AS ads WHERE ads.language IN (:language, 'ru') AND ads.text <> ''
+        ORDER BY (ads.language = :language) DESC LIMIT 1) AS ad
+FROM finished
+""").bindparams(bindparam("delivered", type_=JSON))
+
 
 def now() -> datetime:
     return datetime.now(UTC)
@@ -42,11 +77,23 @@ def digest(*parts: str) -> str:
 class Repository:
     def __init__(self, config: Config):
         self.config = config
-        self.engine = create_async_engine(config.database_url, pool_pre_ping=True)
+        self.engine = create_async_engine(
+            config.database_url,
+            pool_pre_ping=True,
+            pool_size=config.database_pool_size,
+            max_overflow=config.database_pool_overflow,
+        )
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def touch(self, user_id: int, username: str | None, language: str, inviter: int | None) -> str:
         async with self.sessions.begin() as db:
+            if inviter is None or inviter == user_id:
+                return (
+                    await db.scalar(
+                        TOUCH_ACCOUNT, {"id": user_id, "username": username, "language": language}
+                    )
+                    or language
+                )
             stmt = insert(User).values(id=user_id, username=username)
             created = await db.scalar(stmt.on_conflict_do_nothing().returning(User.id))
             if created is None:
@@ -125,12 +172,57 @@ class Repository:
         if entry and not entry.enabled:
             raise Failure(Code.DISABLED)
 
+    def download_access(self, user_id: int, platform: str):
+        paid = (
+            select(func.max(Subscription.expires_at)).where(Subscription.user_id == User.id).correlate(User)
+        )
+        maintenance = select(Setting.value).where(Setting.name == "maintenance")
+        enabled = select(Platform.enabled).where(Platform.name == platform)
+        active = func.greatest(User.granted_until, paid.scalar_subquery()) > func.now()
+        daily = select(Setting.value).where(
+            Setting.name == case((active, "premium_daily"), else_="free_daily")
+        )
+        return (
+            select(
+                User,
+                UserSetting.language,
+                active,
+                maintenance.scalar_subquery(),
+                enabled.scalar_subquery(),
+                daily.correlate(User).scalar_subquery(),
+            )
+            .outerjoin(UserSetting, UserSetting.user_id == User.id)
+            .where(User.id == user_id)
+        )
+
+    def check_download_access(self, user: User, maintenance, enabled) -> None:
+        if user.banned:
+            raise Failure(Code.BANNED)
+        if maintenance and user.id not in self.config.admins:
+            raise Failure(Code.MAINTENANCE)
+        if enabled is False:
+            raise Failure(Code.DISABLED)
+
+    async def worker_access(self, user_id: int, platform: str) -> tuple[str, bool, Code | None]:
+        async with self.sessions() as db:
+            user, lang, premium, maintenance, enabled, _ = (
+                await db.execute(self.download_access(user_id, platform))
+            ).one()
+        try:
+            self.check_download_access(user, maintenance, enabled)
+        except Failure as exc:
+            return lang or "ru", bool(premium), exc.code
+        return lang or "ru", bool(premium), None
+
     async def submit(
         self, user_id: int, link: Link, status_message: int | None, output: str | None = None
     ) -> Job:
         async with self.sessions.begin() as db:
-            user = await db.get_one(User, user_id, with_for_update=True)
-            await self.allowed(db, user, link.platform)
+            user, _, premium, maintenance, enabled, configured_daily = (
+                await db.execute(self.download_access(user_id, link.platform).with_for_update(of=User))
+            ).one()
+            self.check_download_access(user, maintenance, enabled)
+            premium = bool(premium)
             output = output or ("inspect" if link.mode == Mode.FORMATS else link.mode.value)
             duplicate = await db.scalar(
                 select(Job.id)
@@ -144,20 +236,24 @@ class Repository:
             )
             if duplicate:
                 raise Failure(Code.DUPE)
-            premium = bool(await self.entitlement(db, user))
             day = now().date()
-            usage = await db.get(Usage, (user_id, day), with_for_update=True)
-            if usage is None:
-                usage = Usage(user_id=user_id, day=day, used=0)
-                db.add(usage)
-            daily = int(await self.get_setting("premium_daily" if premium else "free_daily", db))
-            credit = usage.used >= daily
+            default_daily = self.config.premium_daily if premium else self.config.free_daily
+            daily = int(configured_daily) if configured_daily is not None else default_daily
+            debit = None
+            if daily > 0:
+                usage = insert(Usage).values(user_id=user_id, day=day, used=1)
+                debit = await db.scalar(
+                    usage.on_conflict_do_update(
+                        index_elements=[Usage.user_id, Usage.day],
+                        set_={"used": Usage.used + 1},
+                        where=Usage.used < daily,
+                    ).returning(Usage.used)
+                )
+            credit = debit is None
             if credit:
                 if not user.credits:
                     raise Failure(Code.LIMIT)
                 user.credits -= 1
-            else:
-                usage.used += 1
             job = Job(
                 id=uuid4().hex,
                 user_id=user_id,
@@ -204,19 +300,25 @@ class Repository:
             return job
 
     async def claim(self, job_id: str, owner: str) -> Job | None:
+        current = now()
         async with self.sessions.begin() as db:
-            job = await db.get(Job, job_id, with_for_update=True)
-            if not job or job.state not in ("queued", "running"):
-                return None
-            if job.state == "queued" and job.available_at > now():
-                return None
-            if job.state == "running" and job.lease_until and job.lease_until > now():
-                return None
-            job.state = "running"
-            job.attempt += 1
-            job.lease_owner = owner
-            job.lease_until = now() + timedelta(seconds=self.config.lease_seconds)
-            return job
+            return await db.scalar(
+                update(Job)
+                .where(
+                    Job.id == job_id,
+                    or_(
+                        (Job.state == "queued") & (Job.available_at <= current),
+                        (Job.state == "running") & or_(Job.lease_until.is_(None), Job.lease_until <= current),
+                    ),
+                )
+                .values(
+                    state="running",
+                    attempt=Job.attempt + 1,
+                    lease_owner=owner,
+                    lease_until=current + timedelta(seconds=self.config.lease_seconds),
+                )
+                .returning(Job)
+            )
 
     async def owned(self, db: AsyncSession, job_id: str, owner: str) -> Job:
         job = await db.get(Job, job_id, with_for_update=True)
@@ -226,11 +328,19 @@ class Repository:
 
     async def heartbeat(self, job_id: str, owner: str) -> bool:
         async with self.sessions.begin() as db:
-            job = await self.owned(db, job_id, owner)
-            if job.cancel_requested:
-                return False
-            job.lease_until = now() + timedelta(seconds=self.config.lease_seconds)
-            return True
+            return bool(
+                await db.scalar(
+                    update(Job)
+                    .where(
+                        Job.id == job_id,
+                        Job.state == "running",
+                        Job.lease_owner == owner,
+                        Job.cancel_requested.is_(False),
+                    )
+                    .values(lease_until=now() + timedelta(seconds=self.config.lease_seconds))
+                    .returning(Job.id)
+                )
+            )
 
     async def active_jobs(self) -> list[tuple[str, bool]]:
         async with self.sessions() as db:
@@ -247,11 +357,21 @@ class Repository:
             )
             return [(row.id, row.premium) for row in rows]
 
-    async def wait_for_selection(self, job_id: str, owner: str, metadata: dict, message_id: int) -> None:
+    async def wait_for_selection(
+        self,
+        job_id: str,
+        owner: str,
+        metadata: dict,
+        message_id: int,
+        *,
+        verified_media: str | None = None,
+    ) -> None:
         async with self.sessions.begin() as db:
             job = await self.owned(db, job_id, owner)
             if job.cancel_requested:
                 raise Failure(Code.CANCELLED)
+            if verified_media:
+                await self._remember_media(db, job.url, verified_media)
             job.state = "waiting"
             job.menu_message = message_id
             job.metadata_json = metadata
@@ -319,15 +439,52 @@ class Repository:
         *,
         cached: bool = False,
         media_id: str | None = None,
+        delivered: list[dict] | None = None,
+        cache_key: str | None = None,
     ) -> None:
         async with self.sessions.begin() as db:
             job = await self.owned(db, job_id, owner)
+            if delivered is not None:
+                job.delivered = delivered
+            if cache_key and media_id and delivered:
+                await self._store_cache(
+                    db,
+                    cache_key,
+                    [{k: v for k, v in receipt.items() if k != "message_id"} for receipt in delivered],
+                )
+                await self._remember_media(db, job.url, media_id)
             if job.cancel_requested and error is not None:
                 error = Code.CANCELLED
             state = "success" if error is None else "cancelled" if error == Code.CANCELLED else "failed"
             await self._terminal(db, job, state, error, cached)
             if error is None and media_id:
                 await self._qualify(db, job.user_id, media_id)
+
+    async def finish_cached(
+        self,
+        job_id: str,
+        owner: str,
+        media_id: str,
+        delivered: list[dict],
+        language: str,
+    ) -> str | None:
+        async with self.sessions.begin() as db:
+            row = (
+                await db.execute(
+                    FINISH_CACHED,
+                    {
+                        "id": job_id,
+                        "owner": owner,
+                        "delivered": delivered,
+                        "language": language,
+                    },
+                )
+            ).one_or_none()
+            if row is None:
+                raise Failure(Code.SERVICE)
+            if row.needs_reward:
+                await self._qualify(db, row.user_id, media_id)
+            return row.ad
 
     async def cancel(self, user_id: int, job_id: str | None = None) -> list[Job]:
         async with self.sessions.begin() as db:
@@ -362,20 +519,30 @@ class Repository:
                 inviter.credits += self.config.referral_credits
                 referral.rewarded_at = now()
 
-    async def known_media(self, source: str) -> str | None:
+    async def verified_media(self, source: str) -> tuple[str, datetime] | None:
         async with self.sessions() as db:
             row = await db.get(Alias, digest(source))
-            return row.media_id if row and row.expires_at > now() else None
+            if row and row.verified_until and min(row.expires_at, row.verified_until) > now():
+                return row.media_id, min(row.expires_at, row.verified_until)
+            return None
+
+    async def known_media(self, source: str) -> str | None:
+        verified = await self.verified_media(source)
+        return verified[0] if verified else None
 
     async def remember_media(self, source: str, media_id: str) -> None:
         async with self.sessions.begin() as db:
-            expires = now() + timedelta(days=self.config.cache_days)
-            stmt = insert(Alias).values(key=digest(source), media_id=media_id, expires_at=expires)
-            await db.execute(
-                stmt.on_conflict_do_update(
-                    index_elements=[Alias.key], set_={"media_id": media_id, "expires_at": expires}
-                )
-            )
+            await self._remember_media(db, source, media_id)
+
+    async def _remember_media(self, db: AsyncSession, source: str, media_id: str) -> None:
+        current = now()
+        values = {
+            "media_id": media_id,
+            "expires_at": current + timedelta(days=self.config.cache_days),
+            "verified_until": current + timedelta(seconds=self.config.cache_access_seconds),
+        }
+        stmt = insert(Alias).values(key=digest(source), **values)
+        await db.execute(stmt.on_conflict_do_update(index_elements=[Alias.key], set_=values))
 
     async def cache(self, key: str, limit: int) -> list[dict] | None:
         async with self.sessions() as db:
@@ -399,25 +566,34 @@ class Repository:
 
     async def store_cache(self, key: str, files: list[dict]) -> None:
         async with self.sessions.begin() as db:
-            expires = now() + timedelta(days=self.config.cache_days)
-            stmt = insert(Cache).values(key=key, files=files, expires_at=expires)
-            await db.execute(
-                stmt.on_conflict_do_update(
-                    index_elements=[Cache.key], set_={"files": files, "expires_at": expires}
-                )
-            )
+            await self._store_cache(db, key, files)
 
-    async def invalidate_cache(self, key: str) -> None:
+    async def _store_cache(self, db: AsyncSession, key: str, files: list[dict]) -> None:
+        expires = now() + timedelta(days=self.config.cache_days)
+        stmt = insert(Cache).values(key=key, files=files, expires_at=expires)
+        await db.execute(
+            stmt.on_conflict_do_update(
+                index_elements=[Cache.key], set_={"files": files, "expires_at": expires}
+            )
+        )
+
+    async def invalidate_cache(self, key: str, expected: list[dict] | None = None) -> None:
         async with self.sessions.begin() as db:
-            await db.execute(delete(Cache).where(Cache.key == key))
+            row = await db.get(Cache, key, with_for_update=True)
+            if row and (expected is None or row.files == expected):
+                await db.delete(row)
 
     async def advertisement(self, language: str) -> str | None:
         async with self.sessions() as db:
-            for code in dict.fromkeys((language, "ru")):
-                text = await db.scalar(select(Advertisement.text).where(Advertisement.language == code))
-                if text:
-                    return text
-            return None
+            return await db.scalar(
+                select(Advertisement.text)
+                .where(
+                    Advertisement.language.in_((language, "ru")),
+                    Advertisement.text != "",
+                )
+                .order_by((Advertisement.language == language).desc())
+                .limit(1)
+            )
 
     async def housekeeping(self) -> list[Job]:
         async with self.sessions.begin() as db:

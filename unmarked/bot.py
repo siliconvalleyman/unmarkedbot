@@ -3,7 +3,9 @@ import contextlib
 import json
 import re
 import signal
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
+from time import perf_counter
 from typing import Any
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
@@ -32,11 +34,12 @@ from unmarked.admin import router as admin_router
 from unmarked.config import Config
 from unmarked.errors import Code, Failure, configure_logging, log
 from unmarked.i18n import ADMIN, COMMANDS, LANGUAGES, language, tr
+from unmarked.metrics import Metrics
 from unmarked.payments import Payments
 from unmarked.queue import Queue
 from unmarked.repository import Repository
 from unmarked.telegram_io import bot_for, button, erase, keyboard, remove_buttons, status
-from unmarked.urls import find_links, normalize
+from unmarked.urls import Link, find_links, normalize
 
 ID = re.compile(r"^[0-9a-f]{32}$")
 REFERRAL = re.compile(r"^/start(?:@[A-Za-z0-9_]+)?\s+r_([1-9]\d{0,18})$")
@@ -72,6 +75,7 @@ class Accounts(BaseMiddleware):
         critical = bool(message and (message.successful_payment or message.refunded_payment))
         lang = language(user.language_code)
         data["lang"] = lang
+        data["arrived_at"] = perf_counter()
         try:
             referred = REFERRAL.fullmatch(message.text or "") if message else None
             inviter = int(referred[1]) if referred and int(referred[1]) <= 2**63 - 1 else None
@@ -263,25 +267,31 @@ async def publish(queue: Queue, job) -> None:
 
 async def submit(
     message: Message,
-    source: str,
+    source: str | Link,
     lang: str,
     config: Config,
     repo: Repository,
     queue: Queue,
     output: str | None = None,
+    *,
+    metrics: Metrics | None = None,
+    arrived_at: float | None = None,
 ):
-    link = normalize(source, config.extra_hosts)
+    link = normalize(source, config.extra_hosts) if isinstance(source, str) else source
     await queue.rate(f"platform:{link.platform}", config.platform_per_minute)
-    progress = await message.answer(tr(lang, "processing"))
-    try:
-        job = await repo.submit(message.chat.id, link, progress.message_id, output)
-    except Failure as exc:
-        await progress.edit_text(tr(lang, exc.code))
-        return
-    except (SQLAlchemyError, RedisError, OSError):
-        await progress.edit_text(tr(lang, Code.SERVICE))
-        return
-    await publish(queue, job)
+    async with queue.admission(config.max_queued_jobs):
+        progress = await message.answer(tr(lang, "processing"))
+        if metrics is not None and arrived_at is not None:
+            metrics.observe("ack", perf_counter() - arrived_at)
+        try:
+            job = await repo.submit(message.chat.id, link, progress.message_id, output)
+        except Failure as exc:
+            await progress.edit_text(tr(lang, exc.code))
+            return
+        except (SQLAlchemyError, RedisError, OSError):
+            await progress.edit_text(tr(lang, Code.SERVICE))
+            return
+        await publish(queue, job)
 
 
 @router.callback_query(F.data.startswith(("f:", "c:", "m:")))
@@ -307,13 +317,14 @@ async def media_action(
         old = await repo.job(token, user_id)
         if old.menu_message != message.message_id:
             raise Failure(Code.EXPIRED)
-        progress = await message.answer(tr(lang, "downloading"))
-        try:
-            job = await repo.choose(token, user_id, output, progress.message_id)
-        except BaseException:
-            await erase(bot, user_id, progress.message_id)
-            raise
-        await publish(queue, job)
+        async with queue.admission(config.max_queued_jobs):
+            progress = await message.answer(tr(lang, "downloading"))
+            try:
+                job = await repo.choose(token, user_id, output, progress.message_id)
+            except BaseException:
+                await erase(bot, user_id, progress.message_id)
+                raise
+            await publish(queue, job)
         await query.answer()
         await remove_buttons(bot, user_id, message.message_id)
     elif kind == "m":
@@ -329,7 +340,15 @@ async def media_action(
 
 
 @router.message(F.text | F.caption)
-async def links(message: Message, lang: str, config: Config, repo: Repository, queue: Queue):
+async def links(
+    message: Message,
+    lang: str,
+    config: Config,
+    repo: Repository,
+    queue: Queue,
+    metrics: Metrics,
+    arrived_at: float,
+):
     assert message.from_user
     value = message.text or message.caption or ""
     if value.startswith("/"):
@@ -346,11 +365,20 @@ async def links(message: Message, lang: str, config: Config, repo: Repository, q
     seen = set()
     for url in urls:
         try:
-            canonical = normalize(url, config.extra_hosts).url
-            if canonical in seen:
+            link = normalize(url, config.extra_hosts)
+            if link.url in seen:
                 continue
-            seen.add(canonical)
-            await submit(message, canonical, lang, config, repo, queue)
+            seen.add(link.url)
+            await submit(
+                message,
+                link,
+                lang,
+                config,
+                repo,
+                queue,
+                metrics=metrics,
+                arrived_at=arrived_at if len(seen) == 1 else None,
+            )
         except Failure as exc:
             await message.answer(tr(lang, exc.code))
 
@@ -384,24 +412,67 @@ def dispatcher(config: Config, repo: Repository, queue: Queue, bot: Bot) -> Disp
         repo=repo,
         queue=queue,
         payments=Payments(repo, bot),
+        metrics=Metrics(queue.redis),
     )
     dp.update.middleware(Accounts())
     dp.include_routers(admin_router, router)
     return dp
 
 
+def update_actor(update: Update) -> tuple[str, int]:
+    if update.message:
+        return "chat", update.message.chat.id
+    if update.callback_query:
+        return "chat", update.callback_query.from_user.id
+    if update.pre_checkout_query:
+        return "chat", update.pre_checkout_query.from_user.id
+    return "update", update.update_id
+
+
+async def process_updates(dp: Dispatcher, bot: Bot, updates: list[Update], completed: set[int], limit: int):
+    groups = defaultdict(list)
+    for update in updates:
+        if update.update_id not in completed:
+            groups[update_actor(update)].append(update)
+    capacity = asyncio.Semaphore(limit)
+    failures = {}
+
+    async def handle(group):
+        async with capacity:
+            for update in group:
+                try:
+                    await dp.feed_update(bot, update)
+                    completed.add(update.update_id)
+                except Exception as exc:
+                    failures[update.update_id] = exc
+                    break
+
+    await asyncio.gather(*(handle(group) for group in groups.values()))
+    offset = None
+    for update in updates:
+        if update.update_id not in completed:
+            return offset, failures.get(update.update_id)
+        offset = update.update_id + 1
+        completed.remove(update.update_id)
+    return offset, None
+
+
 async def poll(dp: Dispatcher, bot: Bot):
     await bot.delete_webhook(drop_pending_updates=False)
     offset = None
     allowed = dp.resolve_used_update_types()
+    completed: set[int] = set()
+    limit = dp["config"].update_concurrency
     while True:
         try:
             updates = await bot(
                 GetUpdates(offset=offset, timeout=25, allowed_updates=allowed), request_timeout=35
             )
-            for update in updates:
-                await dp.feed_update(bot, update)
-                offset = update.update_id + 1
+            next_offset, failure = await process_updates(dp, bot, updates, completed, limit)
+            if next_offset is not None:
+                offset = next_offset
+            if failure:
+                raise failure
         except TelegramRetryAfter as exc:
             await asyncio.sleep(exc.retry_after)
         except (SQLAlchemyError, RedisError, TelegramAPIError, OSError, TimeoutError) as exc:
@@ -442,6 +513,7 @@ async def main():
             config.webhook_url.rstrip("/") + "/telegram",
             secret_token=config.webhook_secret,
             allowed_updates=dp.resolve_used_update_types(),
+            max_connections=config.update_concurrency,
         )
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
@@ -453,6 +525,7 @@ async def main():
         except NotImplementedError:
             signal.signal(signum, lambda *_: loop.call_soon_threadsafe(stop.set))
     polling = None
+    metrics_task = asyncio.create_task(dp["metrics"].run())
     try:
         await web.TCPSite(runner, "0.0.0.0", config.webhook_port).start()
         if config.webhook_url:
@@ -472,6 +545,8 @@ async def main():
             with contextlib.suppress(asyncio.CancelledError):
                 await polling
         await runner.cleanup()
+        metrics_task.cancel()
+        await asyncio.gather(metrics_task, return_exceptions=True)
         await bot.session.close()
         await queue.redis.aclose()
         await repo.engine.dispose()

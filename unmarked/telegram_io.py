@@ -72,7 +72,7 @@ class SpoolInput(InputFile):
     def __init__(self, folder: Path, name: str, limit: int):
         if not FILE_NAME.fullmatch(name):
             raise Failure(Code.PROCESS)
-        super().__init__(name)
+        super().__init__(name, chunk_size=256 * 1024)
         self.folder = folder
         self.name = name
         self.limit = limit
@@ -120,6 +120,8 @@ async def send_item(
     item: dict,
     folder: Path | None,
     limit: int,
+    *,
+    markup: InlineKeyboardMarkup | None = None,
 ) -> tuple[Message, dict]:
     kind = item["kind"]
     value = SpoolInput(folder, item["path"], limit) if folder else item["id"]
@@ -133,6 +135,7 @@ async def send_item(
             height=item.get("height"),
             duration=item.get("duration"),
             thumbnail=SpoolInput(folder, thumb, 200_000) if folder and thumb else None,
+            reply_markup=markup,
         )
     elif kind == "photo":
         message = await bot.send_photo(chat, value)

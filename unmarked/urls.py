@@ -2,6 +2,7 @@ import ipaddress
 import re
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from unmarked.errors import Code, Failure
@@ -131,6 +132,7 @@ def http_parts(url: str):
     return parts, host
 
 
+@lru_cache(maxsize=2048)
 def normalize(raw: str, extra: tuple[str, ...] = ()) -> Link:
     value = raw.strip()
     if not SCHEME.match(value):

@@ -44,3 +44,24 @@ def test_real_transcoding_merge_audio_and_thumbnail(tmp_path):
         audio = tmp_path / f"media-1.{kind}"
         audio_file(out, audio, kind, 1_000_000)
         assert probe(audio)["streams"][0]["codec_name"] == codec
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg required")
+def test_stream_copy_does_not_probe_the_output(tmp_path, monkeypatch):
+    from unmarked import transcode
+
+    source = tmp_path / "original.mp4"
+    run_ffmpeg("-f", "lavfi", "-i", "color=s=320x180:r=10:d=1", "-c:v", "libx264", source)
+    original_probe = transcode.probe
+    seen = []
+
+    def check(path):
+        seen.append(path)
+        return original_probe(path)
+
+    monkeypatch.setattr(transcode, "probe", check)
+    output = tmp_path / "media-0.mp4"
+    details = transcode.video_file(source, None, output, 500_000, True)
+    assert seen == [source]
+    assert details == {"width": 320, "height": 180, "duration": 1, "has_audio": False}
+    assert original_probe(output)["streams"][0]["codec_name"] == "h264"

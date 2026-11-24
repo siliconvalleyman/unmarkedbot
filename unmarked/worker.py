@@ -4,6 +4,7 @@ import json
 import signal
 import tempfile
 from pathlib import Path
+from time import perf_counter, time
 from uuid import uuid4
 
 from aiogram import Bot
@@ -19,10 +20,12 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from unmarked.broadcast import Broadcaster
 from unmarked.config import Config
+from unmarked.delivery_cache import DeliveryCache
 from unmarked.errors import RETRYABLE, Code, Failure, configure_logging, log
 from unmarked.i18n import tr
+from unmarked.metrics import Metrics
 from unmarked.queue import Queue
-from unmarked.repository import Repository, digest
+from unmarked.repository import Repository, digest, now
 from unmarked.telegram_io import (
     SpoolInput,
     bot_for,
@@ -48,6 +51,10 @@ class Worker:
         self.http = http
         self.spool = config.spool.resolve()
         self.stop = asyncio.Event()
+        self.cache = DeliveryCache(queue.redis, repo)
+        self.processing = asyncio.Semaphore(config.worker_concurrency)
+        self.inflight: dict[str, asyncio.Event] = {}
+        self.metrics = Metrics(queue.redis)
 
     async def guarded(self, job, owner, lang):
         task = asyncio.create_task(self.work(job, owner, lang))
@@ -69,9 +76,15 @@ class Worker:
         job = await self.repo.claim(job_id, owner)
         if not job:
             return
-        lang = await self.repo.language(job.user_id)
+        self.metrics.observe("queue", (now() - job.available_at).total_seconds())
+        lang = "ru"
         delay = 0
         try:
+            lang, premium, denial = await self.repo.worker_access(job.user_id, job.platform)
+            if denial:
+                raise Failure(denial)
+            job.limit = min(job.limit, self.config.file_bytes(premium))
+            job.premium = premium
             if job.cancel_requested:
                 raise Failure(Code.CANCELLED)
             if job.attempt > self.config.max_attempts:
@@ -99,42 +112,66 @@ class Worker:
                 return
             code = Code.CANCELLED
         await self.repo.finish(job.id, owner, code)
+        if code != Code.CANCELLED:
+            self.metrics.outcome(job.platform, False)
         await remove_buttons(self.bot, job.user_id, job.menu_message)
         await status(self.bot, job.user_id, job.status_message, tr(lang, code))
 
     async def work(self, job, owner: str, lang: str) -> None:
-        async with self.repo.sessions() as db:
-            from unmarked.models import User
-
-            account = await db.get_one(User, job.user_id)
-            await self.repo.allowed(db, account, job.platform)
-            premium = bool(await self.repo.entitlement(db, account))
-            job.limit = min(job.limit, self.config.file_bytes(premium))
-            job.premium = premium
         if job.output == "inspect":
-            await self.process(job, owner, lang)
+            key = self.cache.request_key(job) + ":menu"
+            cached = await self.cache.document(key)
+            if cached:
+                await self.show_menu(job, owner, lang, None, cached)
+                return
+            async with self.queue.wait_lock(digest(key), self.config.download_timeout):
+                cached = await self.cache.document(key)
+                if not cached:
+                    await self.process(job, owner, lang)
+                    return
+            await self.show_menu(job, owner, lang, None, cached)
             return
-        timeout = min(self.config.download_timeout + self.config.telegram_timeout, 600)
-        async with self.queue.wait_lock(digest("source", job.url, job.output), timeout):
-            media_id = await self.repo.known_media(job.url)
-            key = self.cache_key(job, media_id) if media_id else None
-            async with self.queue.wait_lock(digest("media", media_id or job.url, job.output), timeout):
-                if key and (cached := await self.repo.cache(key, job.limit)):
-                    if await self.deliver_cached(job, owner, lang, key, cached, media_id):
-                        return
-                await self.process(job, owner, lang)
+        key = self.cache.request_key(job)
+        deadline = asyncio.get_running_loop().time() + min(
+            self.config.download_timeout + self.config.telegram_timeout, 600
+        )
+        hit = await self.cache.lookup(job)
+        delay = 0.04
+        while True:
+            if hit and await self.deliver_cached(job, owner, lang, *hit):
+                return
+            negative = await self.cache.document(key + ":failure")
+            if negative and negative.get("error") in (Code.NETWORK, Code.TIMEOUT):
+                raise Failure(Code(negative["error"]))
+            if pending := self.inflight.get(key):
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(pending.wait(), deadline - asyncio.get_running_loop().time())
+            else:
+                completed = self.inflight[key] = asyncio.Event()
+                try:
+                    async with self.queue.lock(digest(key), 50) as acquired:
+                        if acquired:
+                            hit = await self.cache.lookup(job)
+                            if not hit:
+                                await self.process(job, owner, lang)
+                                return
+                            continue
+                finally:
+                    self.inflight.pop(key, None)
+                    completed.set()
+                await asyncio.sleep(delay)
+                delay = min(0.25, delay * 2)
+            if asyncio.get_running_loop().time() >= deadline:
+                raise Failure(Code.TIMEOUT)
+            hit = await self.cache.hot(job)
 
-    def cache_key(self, job, media_id: str) -> str:
-        policy = str(job.limit) if job.output == "auto" else ""
-        return digest("1", job.platform, media_id, job.output, policy)
-
-    async def deliver_cached(self, job, owner, lang, key, cached, media_id) -> bool:
+    async def deliver_cached(self, job, owner, lang, media_id, cached) -> bool:
         try:
             await self.deliver(job, owner, cached, None, lang)
         except TelegramBadRequest as exc:
             if not stale_file(exc):
                 raise
-            await self.repo.invalidate_cache(key)
+            await self.cache.invalidate(job, media_id, cached)
             return False
         await self.complete(job, owner, lang, media_id, cached=True)
         return True
@@ -146,20 +183,28 @@ class Worker:
         try:
             if job.output != "inspect":
                 await status(self.bot, job.user_id, job.status_message, tr(lang, "downloading"))
-            result = await self.request(endpoint, folder, job, lang)
+            try:
+                async with self.processing:
+                    result = await self.request(endpoint, folder, job, lang)
+            except Failure as exc:
+                if exc.code in (Code.NETWORK, Code.TIMEOUT) and job.output != "inspect":
+                    await self.cache.put(self.cache.request_key(job) + ":failure", {"error": exc.code}, 2)
+                raise
             media_id = result["media_id"]
-            await self.repo.remember_media(job.url, media_id)
             if job.output == "inspect":
-                await self.show_menu(job, owner, lang, folder, result)
+                poster_id = await self.show_menu(job, owner, lang, folder, result)
+                menu = {key: result.get(key) for key in ("title", "duration", "choices")}
+                menu["poster_id"] = poster_id
+                await self.cache.put(self.cache.request_key(job) + ":menu", menu, 90)
                 return
-            key = self.cache_key(job, media_id)
+            key = self.cache.file_key(job, media_id)
             if cached := await self.repo.cache(key, job.limit):
-                if await self.deliver_cached(job, owner, lang, key, cached, media_id):
+                await self.repo.remember_media(job.url, media_id)
+                await self.cache.remember(job, media_id, cached, time() + self.config.cache_access_seconds)
+                if await self.deliver_cached(job, owner, lang, media_id, cached):
                     return
             await self.deliver(job, owner, result["files"], folder, lang)
-            files = [{k: v for k, v in item.items() if k != "message_id"} for item in job.delivered]
-            await self.repo.store_cache(key, files)
-            await self.complete(job, owner, lang, media_id, cached=False)
+            await self.complete(job, owner, lang, media_id, cached=False, cache_key=key)
         finally:
             with contextlib.suppress(ClientError, TimeoutError):
                 async with self.http.delete(endpoint, timeout=ClientTimeout(total=5)):
@@ -182,14 +227,21 @@ class Worker:
                 done, _ = await asyncio.wait([request], timeout=8)
                 if done:
                     result = request.result()
+                    for stage, seconds in result.get("timings", {}).items():
+                        if isinstance(seconds, (float, int)):
+                            self.metrics.observe(stage, seconds)
                     if "error" in result:
                         raise Failure(Code(result["error"]))
                     return result
                 if job.output == "inspect":
                     continue
-                try:
+
+                def read_progress():
                     with SpoolInput(folder, "progress", 6).open_checked() as progress:
-                        value = min(99, max(0, int(progress.read(6))))
+                        return min(99, max(0, int(progress.read(6))))
+
+                try:
+                    value = await asyncio.to_thread(read_progress)
                 except (OSError, ValueError, Failure):
                     continue
                 if value >= previous + 15:
@@ -208,19 +260,23 @@ class Worker:
         minutes, seconds = divmod(duration, 60)
         title = result.get("title") or tr(lang, "choose")
         text = f"{title}\n{minutes}:{seconds:02d}\n\n{tr(lang, 'choose')}"
-        poster = result.get("poster")
+        poster = result.get("poster_id")
+        if folder and result.get("poster"):
+            poster = SpoolInput(folder, result["poster"], 2_000_000)
         if poster:
             try:
-                message = await self.bot.send_photo(
-                    job.user_id, SpoolInput(folder, poster, 2_000_000), caption=text
-                )
+                message = await self.bot.send_photo(job.user_id, poster, caption=text)
             except TelegramBadRequest:
                 message = await self.bot.send_message(job.user_id, text)
         else:
             message = await self.bot.send_message(job.user_id, text)
         try:
             await self.repo.wait_for_selection(
-                job.id, owner, {"choices": result["choices"]}, message.message_id
+                job.id,
+                owner,
+                {"choices": result["choices"]},
+                message.message_id,
+                verified_media=result.get("media_id") if folder else None,
             )
         except BaseException:
             await erase(self.bot, job.user_id, message.message_id)
@@ -233,11 +289,11 @@ class Worker:
                     reply_markup=formats_keyboard(job.id, lang, result["choices"]),
                 )
                 await erase(self.bot, job.user_id, job.status_message)
-                return
+                return message.photo[-1].file_id if message.photo else None
             except TelegramBadRequest as exc:
                 if "message is not modified" in exc.message.lower():
                     await erase(self.bot, job.user_id, job.status_message)
-                    return
+                    return message.photo[-1].file_id if message.photo else None
                 break
             except TelegramAPIError:
                 if retry == 0:
@@ -246,6 +302,7 @@ class Worker:
         await self.repo.cancel(job.user_id, job.id)
         await erase(self.bot, job.user_id, message.message_id)
         await status(self.bot, job.user_id, job.status_message, tr(lang, Code.UPLOAD))
+        return None
 
     async def deliver(self, job, owner, items, folder, lang):
         await status(self.bot, job.user_id, job.status_message, tr(lang, "uploading"))
@@ -258,34 +315,49 @@ class Worker:
                 continue
             if item["size"] > job.limit:
                 raise Failure(Code.SIZE)
+            await self.queue.pace_media(self.cache.namespace, self.config.media_sends_per_second)
             if not await self.repo.heartbeat(job.id, owner):
                 raise Failure(Code.CANCELLED)
-            _, file_id = await send_item(self.bot, job.user_id, item, folder, job.limit)
+            markup = None
+            if len(items) == 1 and item.get("kind") == "video" and item.get("has_audio"):
+                with contextlib.suppress(RedisError, OSError, TimeoutError):
+                    async with asyncio.timeout(0.4):
+                        await self.queue.redis.set(
+                            f"unmarked:convert:{job.id}",
+                            json.dumps({"user": job.user_id, "source": job.url}),
+                            ex=self.config.cache_days * 86400,
+                        )
+                    markup = keyboard([[button(tr(lang, "convert"), f"m:{job.id}")]])
+            started = perf_counter()
+            try:
+                _, file_id = await send_item(self.bot, job.user_id, item, folder, job.limit, markup=markup)
+            finally:
+                self.metrics.observe("upload", perf_counter() - started)
             job.delivered = [*job.delivered, file_id]
-            await self.repo.media_checkpoint(job.id, owner, job.delivered)
+            if index < len(items) - 1:
+                await self.repo.media_checkpoint(job.id, owner, job.delivered)
 
-    async def complete(self, job, owner, lang, media_id, *, cached):
-        await self.repo.finish(job.id, owner, cached=cached, media_id=media_id)
+    async def complete(self, job, owner, lang, media_id, *, cached, cache_key=None):
+        ad = None
+        if cached:
+            ad = await self.repo.finish_cached(job.id, owner, media_id, job.delivered, lang)
+        else:
+            await self.repo.finish(
+                job.id,
+                owner,
+                media_id=media_id,
+                delivered=job.delivered,
+                cache_key=cache_key,
+            )
+        self.metrics.outcome(job.platform, True, cached)
+        self.metrics.observe("total", (now() - job.created_at).total_seconds())
+        if cache_key:
+            files = [{k: v for k, v in item.items() if k != "message_id"} for item in job.delivered]
+            await self.cache.remember(job, media_id, files, time() + self.config.cache_access_seconds)
         with contextlib.suppress(TelegramAPIError, SQLAlchemyError, RedisError):
-            if len(job.delivered) == 1 and job.delivered[0].get("has_audio"):
-                token = uuid4().hex
-                await self.queue.redis.set(
-                    f"unmarked:convert:{token}",
-                    json.dumps(
-                        {
-                            "user": job.user_id,
-                            "source": job.url,
-                        }
-                    ),
-                    ex=self.config.cache_days * 86400,
-                )
-                await self.bot.edit_message_reply_markup(
-                    chat_id=job.user_id,
-                    message_id=job.delivered[0]["message_id"],
-                    reply_markup=keyboard([[button(tr(lang, "convert"), f"m:{token}")]]),
-                )
-            ad = await self.repo.advertisement(lang) if not job.premium else None
-            if ad:
+            if not cached and not job.premium:
+                ad = await self.repo.advertisement(lang)
+            if ad and not job.premium:
                 await self.bot.send_message(job.user_id, ad)
             await erase(self.bot, job.user_id, job.status_message)
 
@@ -308,10 +380,19 @@ class Worker:
         ticks = 0
         while not self.stop.is_set():
             try:
-                for job_id, premium in await self.repo.active_jobs():
-                    await self.queue.publish(job_id, premium)
-                await self.queue.redis.ping()
-                (Path(tempfile.gettempdir()) / "worker-ready").touch()
+                recovered = await self.repo.active_jobs()
+                if recovered:
+                    await self.queue.publish_batch(recovered)
+                else:
+                    await self.queue.redis.ping()
+                await asyncio.to_thread((Path(tempfile.gettempdir()) / "worker-ready").touch)
+                if ticks % 5 == 0:
+                    with contextlib.suppress(*TRANSIENT, ValueError):
+                        async with self.http.get(
+                            f"{self.config.processor_url}/health", timeout=ClientTimeout(total=0.6)
+                        ) as response:
+                            if response.status == 200:
+                                await self.cache.put("unmarked:metrics:processor", await response.json(), 45)
                 if ticks % 15 == 0:
                     for job in await self.repo.housekeeping():
                         await remove_buttons(self.bot, job.user_id, job.menu_message)
@@ -322,7 +403,8 @@ class Worker:
 
     async def run(self):
         broadcaster = Broadcaster(self.config, self.repo, self.queue, self.bot, self.stop)
-        tasks = [asyncio.create_task(self.consume()) for _ in range(self.config.worker_concurrency)]
+        stats = asyncio.create_task(self.metrics.run())
+        tasks = [asyncio.create_task(self.consume()) for _ in range(self.config.delivery_concurrency)]
         tasks.extend([asyncio.create_task(self.dispatch()), asyncio.create_task(broadcaster.run())])
         try:
             await self.stop.wait()
@@ -333,6 +415,8 @@ class Worker:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            stats.cancel()
+            await asyncio.gather(stats, return_exceptions=True)
 
 
 async def main():
