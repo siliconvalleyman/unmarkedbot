@@ -13,7 +13,7 @@ See the [media recognition validation report](benchmarks/smart-recognition-repor
 ## Deploy with Docker Compose
 
 1. Install Docker Engine and Compose v2 on a Linux host, or use Docker Desktop with Linux containers.
-2. Copy `.env.example` to `.env`. Set `BOT_TOKEN` from [@BotFather](https://t.me/BotFather), a random hex `POSTGRES_PASSWORD`, your numeric `ADMIN_IDS`, and `SUPPORT_CONTACT`. Configure contact information in the bot profile as well.
+2. Copy `.env.example` to `.env`. Set `BOT_TOKEN` from [@BotFather](https://t.me/BotFather), a random hex `POSTGRES_PASSWORD`, your numeric `OWNER_TELEGRAM_ID`, and `SUPPORT_CONTACT`. Configure contact information in the bot profile as well.
 3. Start the services.
 
    ```sh
@@ -22,7 +22,7 @@ See the [media recognition validation report](benchmarks/smart-recognition-repor
    docker compose logs -f bot worker processor
    ```
 
-4. In Telegram, open your bot and run `/start`. Send an authorized test link. Use `/admin` from an account in `ADMIN_IDS`.
+4. In Telegram, open your bot and run `/start`. Send an authorized test link. Use `/admin` in a private chat from the configured owner account.
 
 The migration service runs before the bot and worker. Compose keeps PostgreSQL, Redis, the media processor, the egress proxy and the optional Bot API server off published ports. The bot health port is published to loopback for local checks or a reverse proxy.
 
@@ -53,7 +53,7 @@ Telegram permits new multipart uploads of up to 50 MB through its cloud Bot API 
 | Environment variable | Default or purpose |
 | --- | --- |
 | `BOT_TOKEN`, `POSTGRES_PASSWORD` | Required BotFather token and Compose database password. Use a random hex database password or supply an explicitly escaped DSN. |
-| `ADMIN_IDS`, `SUPPORT_CONTACT` | Numeric admin IDs separated by commas or spaces and the contact for support. |
+| `OWNER_TELEGRAM_ID`, `SUPPORT_CONTACT` | The sole owner's numeric Telegram ID and the support contact. |
 | `DATABASE_URL`, `REDIS_URL` | Compose uses its private PostgreSQL and Redis. Override for local development and testing. Use PostgreSQL with `postgresql+asyncpg://`. |
 | `MAX_LINKS`, `MAX_ATTACHMENTS` | Per-message and per-post processing safeguards. Defaults are 5 unique URLs and 10 attachments. Additional messages can be sent immediately through the same queue. |
 | `WORKER_CONCURRENCY`, `PROCESSOR_CONCURRENCY` | 3 simultaneous jobs in each service. Size them to the host and planned worker replicas. |
@@ -77,8 +77,40 @@ Telegram permits new multipart uploads of up to 50 MB through its cloud Bot API 
 ## Operations
 
 - **Queue and caching.** PostgreSQL owns the job state, deadlines, leases and delivery checkpoints. Redis handles one queue ordered by readiness, scheduled retries, Telegram send pacing and distributed locks. The worker rebuilds pending dispatch entries from PostgreSQL after a Redis restart. Cache entries use Telegram `file_id`s and get rebuilt on Telegram file-reference errors. A crash after Telegram accepts an upload and before the checkpoint commits can cause an individual attachment to be sent again.
-- **Admin.** `/admin` shows retained download statistics, activity, queue and disk state, and sanitized error codes. Admins can search for users, restrict abusive accounts, toggle platforms and maintenance, and confirm operational broadcasts. Admin statistics on downloads cover the retained history period.
+- **Admin.** The Russian-language control center runs in the owner's private Telegram chat. PostgreSQL stores audited state changes and operational reports. Redis batches short-lived timings and carries worker heartbeats and alerts.
 - **Security and privacy.** Keep the processor on an internal network with only the dedicated egress proxy. The proxy resolves and connects to vetted public IPs, including when extractors follow redirects. The processor receives no database, Redis, or Telegram credentials. It rejects private or access-controlled media. Temporary files are deleted after jobs, and stale directories get reaped. PostgreSQL retains Telegram identifiers, language preferences and operational records. Expiration removes download and application audit history according to `RETENTION_DAYS`.
+
+## Owner control center
+
+Set `OWNER_TELEGRAM_ID` to the owner's numeric Telegram user ID and open the bot's private chat with that account. `/admin` opens the panel. A single legacy `ADMIN_IDS` value works as a fallback. A legacy list containing multiple distinct IDs disables administration until `OWNER_TELEGRAM_ID` is configured. The bot and worker must share the owner configuration.
+
+- **Обзор** and **Пользователи** show observed users, rolling 1/7/30-day activity, new users today, current work, outcomes and delivery latency. Success rate uses completed successes and failures. The overview percentiles use successful observations from the past 24 hours.
+- **Загрузки** exports UTF-8 CSV for today, yesterday, the last 7 or 30 calendar days, or all available recorded history. Report dates and daily buckets use UTC. A new day starts at 00:00 UTC. Daily aggregates preserve terminal counts and measured delivery durations after detailed history expires. After 400 days, daily download aggregates are combined into an archive bucket that contributes to all-time totals. Days purged before migration 0005 cannot be recovered.
+- **Платформы** reports platform-specific outcomes and recent degradation. The diagnostic action accepts a public fixture URL for that platform and submits a normal download to the owner's chat. The job runs through the same URL, egress, and download controls as other requests.
+- **Производительность** shows histogram percentiles for the current and previous UTC hour. **Ошибки** shows the request ID, allowlisted failure stage and timings. Stages recorded by the media child are precise where the child returns a result. A killed or timed-out child can only be attributed to its last externally observed stage. Historical jobs created before instrumentation may have no per-stage timing.
+- **Очередь задач** shows leases, retries and pending work. Pausing prevents new claims and refreshes unstarted deadlines on resume. Work already leased can finish. Cancellation is limited to jobs without a live lease. The recovery action republishes work eligible for a lease. A dead OS process requires the deployment supervisor or an operator restart. Eligible failed deliveries can be replayed once during the existing short-lived retry window and are sent only to the original requester.
+- **Кэш** shows the database cache and an estimate of saved time based on successful cold and warm deliveries. It can remove expired records or malformed cache payloads. Telegram rejects invalid File IDs during delivery and the bot replaces those entries through its existing fallback.
+- **Состояние сервера** and **Уведомления** report sampled health. CPU and memory readings describe the sampled container or compatible host. Network throughput is incoming traffic where the deployment exposes counters. PostgreSQL, Redis, processor health, worker heartbeats and Telegram API are checked independently. Missing measurements are displayed as unavailable.
+- **Управление сервисом** provides maintenance mode, a fixed allowlist of configuration values, health checks and cleanup. Maintenance blocks new downloads and new format choices while existing jobs drain. Temporary cleanup runs in the processor, skips protected attempts and only reaps files older than the job timeout plus a safety interval.
+
+### Monitoring configuration
+
+The default sampler runs every 30 seconds. Alerts require two successive unhealthy observations and are deduplicated while open. After recovery, the same incident type has a cooldown. Telegram outages can delay delivery until connectivity returns.
+
+| Environment variable | Default | Purpose |
+|---|---:|---|
+| `ADMIN_MONITOR_SECONDS` | 30 | Sampling interval in seconds |
+| `ADMIN_ALERT_COOLDOWN` | 1800 | Minimum seconds between repeated alerts for a component |
+| `ADMIN_ALERT_MIN_SAMPLES` | 10 | Minimum sample or repeated-extraction count |
+| `ADMIN_ALERT_FAILURE_PERCENT` | 35 | Recent platform failure threshold |
+| `ADMIN_ALERT_LATENCY_SECONDS` | 120 | Recent average successful delivery threshold |
+| `ADMIN_ALERT_QUEUE_SIZE` | 50 | Pending jobs threshold |
+| `ADMIN_ALERT_RESOURCE_PERCENT` | 90 | Sustained CPU or RAM threshold |
+| `ADMIN_ALERT_DISK_MB` | 1024 | Free disk space threshold |
+
+The confirmation state expires after 10 minutes and is tied to both the owner and the confirmation message. Download diagnostics contain fixed stage and outcome codes, numeric timing and cache observations, and request IDs. CSV contains grouped records. Temporary retry grants use the existing Redis expiry.
+
+For upgrades, back up PostgreSQL and deploy with `docker compose up -d --build`. The Compose migration service applies Alembic revision 0005 before the bot and worker start. For a native installation, run `python -m alembic upgrade head` before starting the new bot, worker and processor. Open `/admin`, run a health check and send an authorized test URL to verify delivery and reporting.
 
 ## Back up and restore
 
@@ -157,7 +189,7 @@ The comparison uses the pre-optimization revision `fc6f42f` and the optimization
 
 The audit found redundant account, access, quota, and delivery writes, locks on hot cache hits, repeated format inspection, and a second probe after a lossless remux. The update path now bounds per-chat concurrency and queue admission. Redis caches validated file IDs and public menu data. Processor-only snapshots hold short-lived transport data for eligible anonymous selections. Provider visibility and operational access checks run for delivery. An exact source must have a recent anonymous check before a file ID can be reused. Provider access changes can take up to the configured cache check interval to appear.
 
-The 300 ms acknowledgement target held at 10 simulated users. Larger bursts still spend time in admission and PostgreSQL, and the warm-cache delivery gain at 500 users was 49%, below the 70–90% target. Use `/admin` → **Queue & server** to check acknowledgement and queue percentiles, cache reuse, platform errors, and processor resources before tuning delivery or processing limits. Size the combined database pools within the PostgreSQL connection budget. Measure the self-hosted Bot API on the deployment host if large uploads dominate. Hardware acceleration has no measured benefit for the stream-copy workload.
+The 300 ms acknowledgement target held at 10 simulated users. Larger bursts still spend time in admission and PostgreSQL, and the warm-cache delivery gain at 500 users was 49%, below the 70–90% target. Use `/admin` → **Производительность** and **Состояние сервера** to check acknowledgement and queue percentiles, cache reuse, platform errors, and processor resources before tuning delivery or processing limits. Size the combined database pools within the PostgreSQL connection budget. Measure the self-hosted Bot API on the deployment host if large uploads dominate. Hardware acceleration has no measured benefit for the stream-copy workload.
 
 To reproduce, start isolated PostgreSQL and Redis services, set the test DSN and Redis DB 15 as above, and apply migrations. The load harness truncates test data and flushes that Redis database. Run the same harness from each revision with PostgreSQL, Redis, and fixture settings held fixed.
 

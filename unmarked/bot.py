@@ -44,6 +44,7 @@ from unmarked.interface import (
     section,
 )
 from unmarked.metrics import Metrics
+from unmarked.monitor import Monitor
 from unmarked.queue import Queue
 from unmarked.repository import Repository
 from unmarked.telegram_io import bot_for, erase, status
@@ -83,7 +84,15 @@ class Accounts(BaseMiddleware):
         lang = "ru"
         data["lang"] = lang
         data["arrived_at"] = perf_counter()
+        admin_update = (
+            message
+            and (message.text or "").partition(" ")[0].partition("@")[0].lower() == "/admin"
+            or callback
+            and (callback.data or "").startswith("a:")
+        )
         try:
+            if admin_update:
+                return await handler(event, data)
             data["lang"] = lang = await data["repo"].touch(user.id, user.username, lang)
             return await handler(event, data)
         except Failure as exc:
@@ -189,13 +198,16 @@ async def submit(
     replace: bool = False,
     exclude_format: str | None = None,
     source_message: str | None = None,
+    recognition_seconds: float | None = None,
 ):
     link = normalize(source, config.extra_hosts) if isinstance(source, str) else source
     async with queue.admission(config.max_queued_jobs):
         job_id = uuid4().hex
         view = progress(lang, job_id, "processing")
         status_message = message if replace else await view.send(message)
-        presentation: dict[str, str | bool] = {}
+        presentation: dict[str, str | bool | float] = {}
+        if recognition_seconds is not None:
+            presentation["recognition_seconds"] = round(recognition_seconds, 6)
         if source_message:
             presentation["source_message"] = source_message
         if replace:
@@ -357,7 +369,8 @@ async def links(
     ]
     parsed_at = perf_counter()
     urls = find_links(value, embedded, 128)
-    metrics.observe("url_parse", perf_counter() - parsed_at)
+    recognition_seconds = perf_counter() - parsed_at
+    metrics.observe("url_parse", recognition_seconds)
     if not urls:
         await download_error(lang, Code.URL).send(message)
         return
@@ -365,7 +378,11 @@ async def links(
     shown_errors: set[Code] = set()
     for url in urls:
         try:
-            link = normalize(url, config.extra_hosts)
+            normalizing = perf_counter()
+            try:
+                link = normalize(url, config.extra_hosts)
+            finally:
+                metrics.observe("normalization", perf_counter() - normalizing)
             if link.url in seen:
                 continue
             if len(seen) >= config.max_links:
@@ -382,6 +399,7 @@ async def links(
                 metrics=metrics,
                 arrived_at=arrived_at if len(seen) == 1 else None,
                 source_message=str(message.message_id) if len(urls) > 1 else None,
+                recognition_seconds=recognition_seconds,
             )
         except Failure as exc:
             if exc.code not in shown_errors:
@@ -423,6 +441,7 @@ def dispatcher(config: Config, repo: Repository, queue: Queue, bot: Bot) -> Disp
         queue=queue,
         metrics=Metrics(queue.redis),
     )
+    dp["monitor"] = Monitor(config, repo, queue, bot)
     dp.update.middleware(Accounts())
     dp.include_routers(admin_router, router)
     return dp
@@ -589,6 +608,7 @@ async def main():
             signal.signal(signum, lambda *_: loop.call_soon_threadsafe(stop.set))
     polling = None
     metrics_task = asyncio.create_task(dp["metrics"].run())
+    monitor_task = asyncio.create_task(dp["monitor"].run()) if config.admins else None
     try:
         await web.TCPSite(runner, "0.0.0.0", config.webhook_port).start()
         if config.webhook_url:
@@ -609,7 +629,11 @@ async def main():
                 await polling
         await runner.cleanup()
         metrics_task.cancel()
-        await asyncio.gather(metrics_task, return_exceptions=True)
+        tasks = [metrics_task]
+        if monitor_task:
+            monitor_task.cancel()
+            tasks.append(monitor_task)
+        await asyncio.gather(*tasks, return_exceptions=True)
         await bot.session.close()
         await queue.redis.aclose()
         await repo.engine.dispose()

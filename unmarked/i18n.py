@@ -78,6 +78,8 @@ METRIC_LABELS = {
     "total": "Доставка целиком",
     "loop_lag": "Задержка цикла событий",
     "url_parse": "Разбор ссылок",
+    "normalization": "Нормализация URL",
+    "merge": "Объединение аудио и видео",
     "resolve_link": "Переход по ссылке",
     "short_redirect": "Раскрытие короткой ссылки",
     "extractor_boot": "Запуск загрузчика",

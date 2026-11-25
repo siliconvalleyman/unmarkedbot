@@ -8,6 +8,7 @@ import signal
 import sys
 import time
 from collections import OrderedDict
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -139,16 +140,16 @@ async def run_child(request: dict, path: Path, config: Config) -> dict:
                     output, _ = communicate.result()
                     break
                 if await exceeds_budget():
-                    return {"error": Code.DISK.value}
+                    return {"error": Code.DISK.value, "stage": "disk_checks"}
         if p.returncode:
-            return {"error": Code.PROCESS.value}
+            return {"error": Code.PROCESS.value, "stage": "child_start"}
         if await exceeds_budget():
-            return {"error": Code.DISK.value}
+            return {"error": Code.DISK.value, "stage": "disk_checks"}
         result = json.loads(output)
         result.setdefault("timings", {})["disk_checks"] = disk_seconds
         return result
     except TimeoutError:
-        return {"error": Code.TIMEOUT.value}
+        return {"error": Code.TIMEOUT.value, "stage": "processor_rpc"}
     finally:
         if p.returncode is None or (os.name != "nt" and not communicate.done()):
             await terminate(p)
@@ -218,6 +219,8 @@ def make_app(config: Config) -> web.Application:
         except (TypeError, ValueError) as exc:
             raise web.HTTPBadRequest() from exc
 
+    children: set[Path] = set()
+
     async def process(req):
         nonlocal sample, slot_limit
         path = work_path(spool, req.match_info["attempt"])
@@ -249,15 +252,15 @@ def make_app(config: Config) -> web.Application:
                     sample = current
         assert sample is not None
         if capacity.locked() or len(active) >= slot_limit:
-            return web.json_response({"error": Code.BUSY.value})
+            return web.json_response({"error": Code.BUSY.value, "stage": "processor_capacity"})
         async with capacity:
             budget = config.spool_budget_mb * MB // config.processor_concurrency
             disk = await asyncio.to_thread(shutil.disk_usage, spool)
             budget = min(budget, (disk.free - config.disk_reserve_mb * MB) // config.processor_concurrency)
             if budget < 8 * MB:
-                return web.json_response({"error": Code.DISK.value})
+                return web.json_response({"error": Code.DISK.value, "stage": "disk_checks"})
             if len(active) >= slot_limit:
-                return web.json_response({"error": Code.BUSY.value})
+                return web.json_response({"error": Code.BUSY.value, "stage": "processor_capacity"})
             if path in active:
                 raise web.HTTPConflict()
             active.add(path)
@@ -295,7 +298,11 @@ def make_app(config: Config) -> web.Application:
                     if item and item[0] > time.monotonic():
                         snapshots[link.url] = item
                         payload["snapshot"] = item[1]
-                result = await run_child(payload, path, config)
+                children.add(path)
+                try:
+                    result = await run_child(payload, path, config)
+                finally:
+                    children.discard(path)
                 if snapshot := result.pop("_snapshot", None):
                     if isinstance(snapshot, dict) and len(json.dumps(snapshot)) <= 12_000:
                         snapshots[link.url] = (time.monotonic() + 90, snapshot)
@@ -305,7 +312,7 @@ def make_app(config: Config) -> web.Application:
                 keep = "files" in result
                 return web.json_response(result)
             except (OSError, ValueError):
-                return web.json_response({"error": Code.PROCESS.value})
+                return web.json_response({"error": Code.PROCESS.value, "stage": "processor_io"})
             finally:
                 active.discard(path)
                 remove_requested = path in cleanup_requested
@@ -321,19 +328,25 @@ def make_app(config: Config) -> web.Application:
             await asyncio.to_thread(shutil.rmtree, path, True)
         return web.Response(status=204)
 
+    reap_lock = asyncio.Lock()
+
+    async def cleanup():
+        async with reap_lock:
+            for url, entry in list(snapshots.items()):
+                if entry[0] <= time.monotonic():
+                    snapshots.pop(url, None)
+            expired = await asyncio.to_thread(
+                stale_attempts, spool, frozenset(active), config.job_timeout + 120
+            )
+            for path in expired:
+                if path not in active:
+                    await asyncio.to_thread(shutil.rmtree, path, True)
+
     async def reap(application):
         async def loop():
             while True:
                 await asyncio.sleep(60)
-                for url, entry in list(snapshots.items()):
-                    if entry[0] <= time.monotonic():
-                        snapshots.pop(url, None)
-                expired = await asyncio.to_thread(
-                    stale_attempts, spool, frozenset(active), config.job_timeout + 120
-                )
-                for path in expired:
-                    if path not in active:
-                        await asyncio.to_thread(shutil.rmtree, path, True)
+                await cleanup()
 
         task = asyncio.create_task(loop())
         yield
@@ -343,20 +356,52 @@ def make_app(config: Config) -> web.Application:
 
     app.cleanup_ctx.append(reap)
 
+    async def cleanup_request(req):
+        await cleanup()
+        return web.json_response({"complete": True})
+
+    def tools():
+        installed = {}
+        for package in ("yt-dlp", "gallery-dl"):
+            with contextlib.suppress(PackageNotFoundError):
+                installed[package] = version(package)
+        return installed, bool(shutil.which("ffmpeg")), bool(shutil.which("ffprobe"))
+
+    installed, ffmpeg, ffprobe = tools()
+    health_sample: Resources | None = None
+    health_values: tuple[float | None, float | None, float | None] = (None, None, None)
+
     async def health(req):
+        from unmarked.monitor import utilization
+
+        nonlocal health_sample, health_values
         disk = await asyncio.to_thread(shutil.disk_usage, spool)
+        if health_sample is None or time.monotonic() - health_sample.sampled_at >= 5:
+            current = await asyncio.to_thread(resources)
+            if health_sample is None or current.sampled_at > health_sample.sampled_at:
+                health_values = utilization(health_sample, current)
+                health_sample = current
         available = disk.free > config.disk_reserve_mb * MB
+        cpu, memory, receive = health_values
         return web.json_response(
             {
                 "active": len(active),
+                "children": len(children),
                 "free_bytes": disk.free,
+                "total_bytes": disk.total,
                 "slots": slot_limit,
-                "memory": sample.memory if sample else None,
-                "cpu_usec": sample.cpu_usec if sample else None,
+                "cpu": cpu,
+                "memory": memory,
+                "receive": receive,
+                "ready": available,
+                "extractors": installed,
+                "ffmpeg": ffmpeg,
+                "ffprobe": ffprobe,
             },
             status=200 if available else 503,
         )
 
+    app.router.add_post("/cleanup", cleanup_request)
     app.router.add_post("/attempt/{attempt}", process)
     app.router.add_post("/resolve", resolve)
     app.router.add_delete("/attempt/{attempt}", remove)

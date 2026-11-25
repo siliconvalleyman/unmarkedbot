@@ -51,11 +51,15 @@ WITH finished AS (
     WHERE id = :id AND state = 'running' AND lease_owner = :owner
     RETURNING id, user_id, platform
 ), logged AS (
-    INSERT INTO download_history (job_id, user_id, platform, outcome, cache_hit)
-    SELECT id, user_id, platform, 'success', true FROM finished
+    INSERT INTO download_history (job_id, user_id, platform, outcome, cache_hit, diagnostics)
+    SELECT id, user_id, platform, 'success', true, :diagnostics FROM finished
 )
 SELECT id FROM finished
-""").bindparams(bindparam("delivered", type_=JSON))
+""").bindparams(bindparam("delivered", type_=JSON), bindparam("diagnostics", type_=JSON))
+
+
+def queue_paused():
+    return select(Setting.name).where(Setting.name == "queue_pause").exists()
 
 
 def now() -> datetime:
@@ -133,11 +137,9 @@ class Repository:
 
     async def worker_access(self, user_id: int, platform: str) -> tuple[str, Code | None]:
         async with self.sessions() as db:
-            user, lang, maintenance, enabled = (
-                await db.execute(self.download_access(user_id, platform))
-            ).one()
+            user, lang, _, enabled = (await db.execute(self.download_access(user_id, platform))).one()
         try:
-            self.check_download_access(user, maintenance, enabled)
+            self.check_download_access(user, None, enabled)
         except Failure as exc:
             return lang or "ru", exc.code
         return lang or "ru", None
@@ -150,13 +152,16 @@ class Repository:
         output: str | None = None,
         *,
         job_id: str | None = None,
-        presentation: dict[str, str | bool] | None = None,
+        presentation: dict[str, str | bool | float] | None = None,
+        audit: Audit | None = None,
     ) -> Job:
         async with self.sessions.begin() as db:
             user, _, maintenance, enabled = (
                 await db.execute(self.download_access(user_id, link.platform).with_for_update(of=User))
             ).one()
             self.check_download_access(user, maintenance, enabled)
+            if audit is not None and job_id and await db.scalar(select(Job.id).where(Job.id == job_id)):
+                raise Failure(Code.EXPIRED)
             output = output or ("inspect" if link.mode == Mode.FORMATS else link.mode.value)
             duplicate = await db.scalar(
                 select(Job.id)
@@ -185,6 +190,8 @@ class Repository:
                 deadline_at=queued + timedelta(seconds=self.config.job_timeout),
             )
             db.add(job)
+            if audit is not None:
+                db.add(audit)
             return job
 
     async def job(self, job_id: str, user_id: int | None = None) -> Job:
@@ -232,7 +239,7 @@ class Repository:
                 .where(
                     Job.id == job_id,
                     or_(
-                        (Job.state == "queued") & (Job.available_at <= current),
+                        (Job.state == "queued") & (Job.available_at <= current) & ~queue_paused(),
                         (Job.state == "running") & or_(Job.lease_until.is_(None), Job.lease_until <= current),
                     ),
                 )
@@ -276,8 +283,8 @@ class Repository:
                 select(Job.id, Job.available_at)
                 .where(
                     or_(
-                        (Job.state == "queued") & (Job.available_at <= now()),
-                        (Job.state == "running") & (Job.lease_until <= now()),
+                        (Job.state == "queued") & (Job.available_at <= now()) & ~queue_paused(),
+                        (Job.state == "running") & or_(Job.lease_until.is_(None), Job.lease_until <= now()),
                     )
                 )
                 .order_by(Job.available_at)
@@ -290,14 +297,14 @@ class Repository:
             rows = await db.execute(
                 select(Job, UserSetting.language)
                 .outerjoin(UserSetting, UserSetting.user_id == Job.user_id)
-                .where(Job.state == "queued", Job.deadline_at <= now())
+                .where(Job.state == "queued", Job.deadline_at <= now(), ~queue_paused())
                 .order_by(Job.deadline_at)
                 .limit(16)
                 .with_for_update(of=Job, skip_locked=True)
             )
             expired = [(job, lang or "ru") for job, lang in rows]
             for job, _ in expired:
-                await self._terminal(db, job, "failed", Code.TIMEOUT)
+                await self._terminal(db, job, "failed", Code.TIMEOUT, diagnostics={"stage": "queue"})
             return expired
 
     async def wait_for_selection(
@@ -354,6 +361,7 @@ class Repository:
         state: str,
         error: Code | None,
         cached: bool = False,
+        diagnostics: dict | None = None,
     ) -> None:
         job.state = state
         job.lease_owner = job.lease_until = None
@@ -368,6 +376,7 @@ class Repository:
                 outcome=state,
                 error=error.value if error else None,
                 cache_hit=cached,
+                diagnostics=diagnostics,
             )
         )
 
@@ -381,6 +390,7 @@ class Repository:
         media_id: str | None = None,
         delivered: list[dict] | None = None,
         cache_key: str | None = None,
+        diagnostics: dict | None = None,
     ) -> None:
         async with self.sessions.begin() as db:
             job = await self.owned(db, job_id, owner)
@@ -396,11 +406,16 @@ class Repository:
             if job.cancel_requested and error is not None:
                 error = Code.CANCELLED
             state = "success" if error is None else "cancelled" if error == Code.CANCELLED else "failed"
-            await self._terminal(db, job, state, error, cached)
+            await self._terminal(db, job, state, error, cached, diagnostics)
 
-    async def finish_cached(self, job_id: str, owner: str, delivered: list[dict]) -> None:
+    async def finish_cached(
+        self, job_id: str, owner: str, delivered: list[dict], diagnostics: dict | None = None
+    ) -> None:
         async with self.sessions.begin() as db:
-            finished = await db.scalar(FINISH_CACHED, {"id": job_id, "owner": owner, "delivered": delivered})
+            finished = await db.scalar(
+                FINISH_CACHED,
+                {"id": job_id, "owner": owner, "delivered": delivered, "diagnostics": diagnostics},
+            )
             if finished is None:
                 raise Failure(Code.SERVICE)
 
@@ -482,6 +497,8 @@ class Repository:
                 await db.delete(row)
 
     async def housekeeping(self) -> list[Job]:
+        from unmarked.analytics import ARCHIVE, ARCHIVED_DAY, COMPACT
+
         async with self.sessions.begin() as db:
             expired = list(
                 await db.scalars(
@@ -494,7 +511,10 @@ class Repository:
             for job in expired:
                 await self._terminal(db, job, "cancelled", Code.EXPIRED)
             threshold = now() - timedelta(days=self.config.retention_days)
-            await db.execute(delete(Job).where(Job.finished_at < threshold))
+            await db.execute(ARCHIVE, {"threshold": threshold})
+            await db.execute(
+                COMPACT, {"threshold": now().date() - timedelta(days=400), "archived_day": ARCHIVED_DAY}
+            )
             for table in (Audit, Broadcast):
                 stmt = delete(table).where(table.created_at < threshold)
                 if table is Broadcast:

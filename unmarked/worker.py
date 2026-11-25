@@ -22,6 +22,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from unmarked.broadcast import Broadcaster
 from unmarked.config import Config
 from unmarked.delivery_cache import DeliveryCache
+from unmarked.diagnostics import CURRENT, Trace, mark
 from unmarked.errors import RETRYABLE, Code, Failure, configure_logging, log
 from unmarked.interface import (
     action,
@@ -33,6 +34,7 @@ from unmarked.interface import (
     retry_actions,
 )
 from unmarked.metrics import Metrics
+from unmarked.monitor import CLEANUP, PROCESSOR, WORKERS
 from unmarked.progress import TransferProgress
 from unmarked.queue import Queue
 from unmarked.repository import Repository, digest, now
@@ -75,6 +77,7 @@ class Worker:
         )
         self.inflight: dict[str, asyncio.Event] = {}
         self.metrics = Metrics(queue.redis)
+        self.identity = uuid4().hex
 
     async def guarded(self, job, owner, lang):
         task = asyncio.create_task(self.work(job, owner, lang))
@@ -95,11 +98,22 @@ class Worker:
                     await task
 
     async def run_one(self, job_id: str):
+        trace = Trace()
+        token = CURRENT.set(trace)
+        try:
+            await self.run_attempt(job_id, trace)
+        finally:
+            CURRENT.reset(token)
+
+    async def run_attempt(self, job_id: str, trace: Trace):
         owner = uuid4().hex
         job = await self.repo.claim(job_id, owner)
         if not job:
             return
         self.metrics.observe("queue", (now() - job.available_at).total_seconds())
+        recognition = (job.metadata_json or {}).get("recognition_seconds")
+        if isinstance(recognition, (int, float)):
+            trace.add("url_parse", recognition)
         lang = "ru"
         delay = 0.0
         try:
@@ -108,6 +122,7 @@ class Worker:
                 raise Failure(denial)
             if job.cancel_requested:
                 raise Failure(Code.CANCELLED)
+            mark("queue")
             if job.attempt > self.config.max_attempts:
                 raise Failure(Code.TIMEOUT)
             remaining = (
@@ -116,8 +131,14 @@ class Worker:
             if remaining <= 0:
                 raise Failure(Code.TIMEOUT)
             async with asyncio.timeout(remaining):
-                link = normalize(job.url, self.config.extra_hosts)
+                mark("normalization")
+                started = perf_counter()
+                try:
+                    link = normalize(job.url, self.config.extra_hosts)
+                finally:
+                    self.metrics.observe("normalization", perf_counter() - started)
                 if needs_resolution(link):
+                    mark("short_redirect")
                     started = perf_counter()
                     try:
                         target = await self.resolve(link)
@@ -180,7 +201,8 @@ class Worker:
                 await self.progress_status(job, lang, "retry")
                 return
             code = Code.CANCELLED
-        await self.repo.finish(job.id, owner, code)
+        trace.add("total", (now() - (job.queued_at or job.created_at)).total_seconds())
+        await self.repo.finish(job.id, owner, code, diagnostics=trace.document())
         if code != Code.CANCELLED:
             self.metrics.outcome(job.platform, False)
         if job.menu_message and job.menu_message != job.status_message:
@@ -261,6 +283,7 @@ class Worker:
             await self.queue.schedule(job.id, due)
 
     async def work(self, job, owner: str, lang: str) -> None:
+        mark("cache_lookup")
         if job.output == "inspect":
             key = self.cache.request_key(job) + ":menu"
             cached = await self.cache.document(key)
@@ -281,8 +304,15 @@ class Worker:
             await self.show_menu(job, owner, lang, cached)
             return
         started = perf_counter()
-        hit = await self.cache.lookup(job)
-        self.metrics.observe("cache_lookup", perf_counter() - started)
+        try:
+            hit = await self.cache.lookup(job)
+        finally:
+            self.metrics.observe("cache_lookup", perf_counter() - started)
+        if (trace := CURRENT.get()) is not None:
+            if hit:
+                trace.cache_hits += 1
+            else:
+                trace.cache_misses += 1
         if hit and await self.deliver_cached(job, owner, lang, *hit):
             return
         await self.download_or_join(job, owner, lang)
@@ -317,6 +347,7 @@ class Worker:
         while True:
             if hit and await self.deliver_cached(job, owner, lang, *hit):
                 return
+            mark("coalescing")
             if not manual_retry:
                 negative = await self.cache.document(key + ":failure")
                 if negative and negative.get("error") in (Code.NETWORK, Code.TIMEOUT):
@@ -357,14 +388,17 @@ class Worker:
         endpoint = f"{self.config.processor_url}/attempt/{attempt}"
         try:
             try:
+                mark("processor_wait")
                 started = perf_counter()
                 async with self.processing:
                     self.metrics.observe("processor_wait", perf_counter() - started)
+                    mark("processor_rpc")
                     result = await self.request(endpoint, folder, job, lang)
             except Failure as exc:
                 if exc.code in (Code.NETWORK, Code.TIMEOUT) and job.output != "inspect":
                     await self.cache.put(self.cache.request_key(job) + ":failure", {"error": exc.code}, 2)
                 raise
+            mark("media_validation")
             media_id = result["media_id"]
             if job.output == "inspect":
                 await self.show_menu(job, owner, lang, result, verified_media=media_id)
@@ -372,6 +406,7 @@ class Worker:
                 await self.cache.put(self.cache.request_key(job) + ":menu", menu, 90)
                 return
             key = self.cache.file_key(job, media_id)
+            mark("cache_lookup")
             if cached := await self.repo.cache(key):
                 await self.repo.remember_media(job.url, media_id)
                 await self.cache.remember(job, media_id, cached, time() + self.config.cache_access_seconds)
@@ -412,6 +447,7 @@ class Worker:
                         if isinstance(seconds, (float, int)):
                             self.metrics.observe(stage, seconds)
                     if "error" in result:
+                        mark(result.get("stage", "processor_rpc"))
                         raise Failure(Code(result["error"]), retry_after=result.get("retry_after", 0))
                     return result
                 if job.output == "inspect":
@@ -439,6 +475,7 @@ class Worker:
                     await request
 
     async def show_menu(self, job, owner, lang, result, *, verified_media=None):
+        mark("selection")
         excluded = (job.metadata_json or {}).get("exclude_format")
         choices = [choice for choice in result["choices"] if choice["key"] != excluded]
         if not choices:
@@ -457,7 +494,11 @@ class Worker:
         await self.repo.wait_for_selection(
             job.id,
             owner,
-            {"choices": choices, "caption": bool((job.metadata_json or {}).get("caption"))},
+            {
+                "choices": choices,
+                "caption": bool((job.metadata_json or {}).get("caption")),
+                "recognition_seconds": (job.metadata_json or {}).get("recognition_seconds"),
+            },
             message_id,
             verified_media=verified_media,
         )
@@ -471,6 +512,10 @@ class Worker:
             await self.failure_status(job, lang, Code.UPLOAD)
 
     async def deliver(self, job, owner, items, folder, lang):
+        mark("upload")
+        if (trace := CURRENT.get()) is not None:
+            kinds = {item["kind"] for item in items}
+            trace.media = next(iter(kinds)) if len(kinds) == 1 else "mixed"
         uploading = None
         if folder is not None and job.status_message:
             uploading = asyncio.create_task(self.progress_status(job, lang, "uploading"))
@@ -568,8 +613,16 @@ class Worker:
         job.delivered = [*job.delivered, receipt]
 
     async def complete(self, job, owner, lang, media_id, *, cached, cache_key=None):
+        mark("finalization")
+        trace = CURRENT.get()
+        elapsed = (now() - (job.queued_at or job.created_at)).total_seconds()
+        if trace is not None:
+            trace.add("total", elapsed)
+            if cached:
+                trace.saved_bytes = sum(item.get("size", 0) or 0 for item in job.delivered)
+        diagnostic = trace.document() if trace is not None else None
         if cached:
-            await self.repo.finish_cached(job.id, owner, job.delivered)
+            await self.repo.finish_cached(job.id, owner, job.delivered, diagnostic)
         else:
             await self.repo.finish(
                 job.id,
@@ -577,9 +630,10 @@ class Worker:
                 media_id=media_id,
                 delivered=job.delivered,
                 cache_key=cache_key,
+                diagnostics=diagnostic,
             )
         self.metrics.outcome(job.platform, True, cached)
-        self.metrics.observe("total", (now() - (job.queued_at or job.created_at)).total_seconds())
+        self.metrics.observe("total", elapsed)
         if cache_key:
             files = [{k: v for k, v in item.items() if k != "message_id"} for item in job.delivered]
             await self.cache.remember(job, media_id, files, time() + self.config.cache_access_seconds)
@@ -608,13 +662,26 @@ class Worker:
                 else:
                     await self.queue.redis.ping()
                 await asyncio.to_thread((Path(tempfile.gettempdir()) / "worker-ready").touch)
+                if self.config.admins:
+                    async with self.queue.redis.pipeline(transaction=False) as pipe:
+                        pipe.zadd(WORKERS, {self.identity: time()})
+                        pipe.zremrangebyscore(WORKERS, "-inf", time() - 90)
+                        pipe.expire(WORKERS, 120)
+                        await pipe.execute()
+                    if await self.queue.redis.get(CLEANUP):
+                        with contextlib.suppress(*TRANSIENT):
+                            async with self.http.post(
+                                f"{self.config.processor_url}/cleanup", timeout=ClientTimeout(total=8)
+                            ) as response:
+                                if response.status == 200:
+                                    await self.queue.redis.delete(CLEANUP)
                 if ticks % 5 == 0:
                     with contextlib.suppress(*TRANSIENT, ValueError):
                         async with self.http.get(
                             f"{self.config.processor_url}/health", timeout=ClientTimeout(total=0.6)
                         ) as response:
-                            if response.status == 200:
-                                await self.cache.put("unmarked:metrics:processor", await response.json(), 45)
+                            if response.status in (200, 503):
+                                await self.cache.put(PROCESSOR, await response.json(), 45)
                 if ticks % 15 == 0:
                     for job in await self.repo.housekeeping():
                         lang = await self.repo.language(job.user_id)

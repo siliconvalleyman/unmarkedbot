@@ -266,7 +266,8 @@ def video_file(
             # Keep quality-based encoding while preventing a full oversized first pass.
             video_codec.extend(["-maxrate", str(video_rate), "-bufsize", str(video_rate)])
     common = [*FFMPEG, *paths, *mapping, "-map_metadata", "-1", "-movflags", "+faststart"]
-    execute([*common, *video_codec, *audio_codec, str(output)])
+    with phase("merge" if audio else "processing"):
+        execute([*common, *video_codec, *audio_codec, str(output)])
     encoded = not can_copy
     if output.stat().st_size > limit and fit:
         video_rate = available_rate - (100_000 if track else 0)

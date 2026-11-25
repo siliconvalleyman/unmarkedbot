@@ -66,3 +66,18 @@ python -m benchmarks.encode
 ```
 
 The two new benchmarks can be copied to the baseline worktree for replay. Both use the benchmark fixtures already available there.
+
+## Admin Control Center V1.0
+
+The paired test compares baseline `57cb294` with the control center on Windows, Python 3.13, PostgreSQL 17, and Redis 8. The harness used isolated databases, real bot, repository and worker code, a controlled processor fixture, and a Telegram test double. An owner was configured in both versions. Three paired runs switched execution order in the middle pair. The table reports medians across the three runs.
+
+| Concurrent users | Cache | P95 acknowledgement, before → after | P95 delivery, before → after | Jobs/s, before → after | SQL statements, before → after |
+|---:|---|---:|---:|---:|---:|
+| 10 | Cold | 305 → 288 ms | 601 → 606 ms | 14.3 → 14.2 | 172 → 173 |
+| 10 | Warm | 128 → 154 ms | 229 → 281 ms | 29.3 → 30.4 | 82 → 82 |
+| 50 | Cold | 647 → 573 ms | 3,015 → 2,801 ms | 13.4 → 16.6 | 834 → 827 |
+| 50 | Warm | 373 → 402 ms | 1,249 → 912 ms | 36.6 → 43.1 | 405 → 406 |
+
+Telegram call counts were identical for each before-and-after scenario. The 10-user warm run recorded a 52 ms P95 delivery increase. These short local bursts are sensitive to scheduling variance and cannot establish production latency or the cost of simultaneous dashboard use.
+
+Validation on the same workstation passed the full local PostgreSQL and Redis suite, Alembic schema verification and downgrade/upgrade, Ruff, and mypy. The opt-in live test passed separately with the repository's public CC0 video fixture through the real proxy and processor. Telegram's read-only `getMe` call succeeded. Actual Telegram upload, production load, and every upstream platform require verification on the deployment.

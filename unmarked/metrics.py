@@ -8,6 +8,7 @@ from time import time
 
 from redis.exceptions import RedisError
 
+from unmarked.diagnostics import CURRENT
 from unmarked.i18n import METRIC_LABELS, admin_text
 
 BOUNDS = (10, 25, 50, 100, 200, 300, 500, 750, 1000, 2000, 5000, 10000, 30000, 60000, 300000)
@@ -26,6 +27,8 @@ class Metrics:
         self.pending[f"count:{label}"] += 1
 
     def observe(self, stage: str, seconds: float) -> None:
+        if (trace := CURRENT.get()) is not None:
+            trace.add(stage, seconds)
         if stage in METRIC_LABELS and math.isfinite(seconds):
             bucket = bisect_left(BOUNDS, max(0, seconds) * 1000)
             self.pending[f"time:{stage}:{bucket}"] += 1

@@ -29,7 +29,7 @@ async def services():
     config = Config(
         database_url=database,
         redis_url=redis_url,
-        admin_ids="909",
+        owner_telegram_id=909,
     )
     repo = Repository(config)
     queue = Queue(redis_url)
@@ -39,7 +39,7 @@ async def services():
         await db.execute(
             text(
                 "TRUNCATE users, media_cache, media_aliases, application_settings, "
-                "platform_configuration, broadcasts, admin_audit_logs RESTART IDENTITY CASCADE"
+                "platform_configuration, broadcasts, admin_audit_logs, download_daily RESTART IDENTITY CASCADE"
             )
         )
     await queue.redis.flushdb()
@@ -280,6 +280,7 @@ async def telegram_ui(services, monkeypatch):
         EditMessageText,
         GetMe,
         SendAudio,
+        SendDocument,
         SendMediaGroup,
         SendMessage,
         SendPhoto,
@@ -351,6 +352,12 @@ async def telegram_ui(services, monkeypatch):
             record["caption"] = (
                 method.media.caption if isinstance(method, EditMessageMedia) else method.caption
             )
+        elif isinstance(method, SendDocument):
+            record["document"] = {
+                "file_id": "report",
+                "file_unique_id": "report",
+                "file_name": method.document.filename,
+            }
         elif isinstance(method, (SendVideo, SendAudio)):
             name = "video" if isinstance(method, SendVideo) else "audio"
             record[name] = {
@@ -878,3 +885,162 @@ async def test_admission_and_cache_require_a_recent_check_for_the_same_source(se
         row = await db.get_one(Alias, digest(job.url))
         row.verified_until = now() - timedelta(seconds=1)
     assert not await cache.lookup(job)
+
+
+async def test_admin_control_center_navigation_confirmation_and_csv(services, telegram_ui):
+    from aiogram.methods import AnswerCallbackQuery, SendDocument
+    from sqlalchemy import select
+
+    from unmarked.models import Audit
+
+    repo, _ = services
+    ui = telegram_ui
+    mid = await ui.feed(909, "/admin")
+    regular = await ui.feed(810, "/start")
+    before = ui.messages[810, regular].copy()
+    await ui.feed(810, data="a:control:pause_queue", message_id=regular)
+    assert isinstance(ui.calls[-1], AnswerCallbackQuery)
+    assert ui.messages[810, regular] == before
+    assert not await repo.get_setting("queue_pause")
+    assert len(ui.buttons(909, mid)) == 11
+    for section in (
+        "stats",
+        "users",
+        "downloads",
+        "platforms",
+        "performance",
+        "queue",
+        "cache",
+        "errors",
+        "server",
+        "alerts",
+        "service",
+    ):
+        await ui.feed(909, data=f"a:{section}", message_id=mid)
+        assert "a:home" in ui.buttons(909, mid)
+    for period in ("today", "yesterday", "week", "month", "all"):
+        await ui.feed(909, data=f"a:period:{period}", message_id=mid)
+        assert f"a:csv:{period}" in ui.buttons(909, mid)
+    await ui.feed(909, data="a:csv:all", message_id=mid)
+    assert isinstance(ui.calls[-1], SendDocument)
+    assert ui.calls[-1].document.filename == "unmarked-all.csv"
+    other = await ui.feed(909, "/start")
+    await ui.feed(909, data="a:control:pause_queue", message_id=mid)
+    nonce = next(key for key in ui.buttons(909, mid) if key.startswith("a:confirm:"))
+    await ui.feed(909, data=nonce, message_id=other)
+    assert not await repo.get_setting("queue_pause")
+    await ui.feed(909, data="a:control:pause_queue", message_id=mid)
+    nonce = next(key for key in ui.buttons(909, mid) if key.startswith("a:confirm:"))
+    await ui.feed(909, data=nonce, message_id=mid)
+    await ui.feed(909, data=nonce, message_id=mid)
+    assert await repo.get_setting("queue_pause")
+    async with repo.sessions() as db:
+        assert list(await db.scalars(select(Audit.action).order_by(Audit.id))) == [
+            "open_admin",
+            "download_csv",
+            "pause_queue",
+        ]
+
+
+async def test_owner_controls_preserve_leases_valid_cache_and_analytics(services):
+    import asyncio
+
+    from sqlalchemy import select, update
+
+    from unmarked.admin_controls import cache_state, control
+    from unmarked.analytics import counts, csv_report, report
+    from unmarked.models import Cache, History
+
+    repo, queue = services
+    for user in (1, 2, 3):
+        await repo.touch(user, None, "ru")
+    first, second, third = await asyncio.gather(
+        repo.submit(1, normalize(FIRST), None),
+        repo.submit(2, normalize(FIRST), None),
+        repo.submit(3, normalize(FIRST), None),
+    )
+    assert await repo.claim(first.id, "live")
+    with pytest.raises(Failure, match="banned"):
+        await control(repo, queue, 1, "pause_queue", None)
+    await control(repo, queue, 909, "pause_queue", None)
+    assert await repo.claim(second.id, "pending") is None
+    assert await repo.heartbeat(first.id, "live")
+    with pytest.raises(Failure, match="expired"):
+        await control(repo, queue, 909, "cancel_job", first.id)
+    await asyncio.sleep(0.02)
+    await repo.finish(first.id, "live", diagnostics={"timings": {"total": 4}, "media": "video"})
+    await control(repo, queue, 909, "resume_queue", None)
+    assert (await repo.job(second.id)).deadline_at > second.deadline_at
+    assert await repo.claim(second.id, "stalled")
+    async with repo.sessions.begin() as db:
+        await db.execute(
+            update(Job).where(Job.id == second.id).values(lease_until=now() - timedelta(seconds=1))
+        )
+    await control(repo, queue, 909, "cancel_job", second.id)
+    assert (await repo.job(second.id)).state == "cancelled"
+    assert await repo.claim(third.id, "failure")
+    await repo.finish(third.id, "failure", Code.NETWORK, diagnostics={"stage": "metadata"})
+    async with repo.sessions.begin() as db:
+        db.add(Cache(key="invalid", files=[{"kind": "video"}], expires_at=now() + timedelta(days=1)))
+        db.add(
+            Cache(
+                key="expired", files=[{"kind": "video", "id": "valid"}], expires_at=now() - timedelta(days=1)
+            )
+        )
+        db.add(
+            Cache(key="valid", files=[{"kind": "video", "id": "valid"}], expires_at=now() + timedelta(days=1))
+        )
+        await db.execute(
+            update(Job).where(Job.id == first.id).values(finished_at=now() - timedelta(days=100))
+        )
+    assert (await cache_state(repo))[0].invalid == 1
+    await control(repo, queue, 909, "purge_cache", None)
+    await control(repo, queue, 909, "invalid_cache", None)
+    before, growth = await report(repo, "all")
+    assert counts(before, "outcome") == {"success": 1, "failed": 1, "cancelled": 1}
+    await repo.housekeeping()
+    after, growth = await report(repo, "all")
+    assert csv_report(before, growth) == csv_report(after, growth)
+    async with repo.sessions() as db:
+        assert list(await db.scalars(select(Cache.key))) == ["valid"]
+        assert await db.get(History, first.id) is None
+
+
+async def test_admin_retry_is_single_delivery_and_maintenance_drains(services):
+    import json
+
+    from sqlalchemy import select
+
+    from unmarked.admin import apply_change
+    from unmarked.admin_controls import control
+    from unmarked.models import Audit
+
+    repo, queue = services
+    await repo.touch(101, None, "ru")
+    await repo.touch(102, None, "ru")
+    prior = await repo.submit(101, normalize(OTHER), None)
+    assert await repo.claim(prior.id, "lease")
+    await apply_change(repo, 909, "maintenance", True)
+    assert await repo.worker_access(101, prior.platform) == ("ru", None)
+    with pytest.raises(Failure, match="maintenance"):
+        await repo.submit(102, normalize(OTHER), None)
+    await repo.finish(prior.id, "lease", Code.NETWORK, diagnostics={"stage": "metadata"})
+    await queue.redis.set(
+        f"unmarked:retry:{prior.id}",
+        json.dumps({"retry": True, "source": OTHER, "output": prior.output, "user": 101}),
+        ex=60,
+    )
+    with pytest.raises(Failure, match="maintenance"):
+        await control(repo, queue, 909, "retry_job", prior.id)
+    await apply_change(repo, 909, "maintenance", False)
+    await control(repo, queue, 909, "retry_job", prior.id)
+    async with repo.sessions() as db:
+        jobs = list(await db.scalars(select(Job).where(Job.state == "queued")))
+        assert len(jobs) == 1 and jobs[0].user_id == 101
+        replay = jobs[0].id
+    assert await repo.claim(replay, "retry")
+    await repo.finish(replay, "retry")
+    with pytest.raises(Failure, match="expired"):
+        await control(repo, queue, 909, "retry_job", prior.id)
+    async with repo.sessions() as db:
+        assert list(await db.scalars(select(Audit.target).where(Audit.action == "retry_job"))) == [prior.id]

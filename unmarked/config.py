@@ -8,7 +8,7 @@ MB = 1_000_000
 
 
 class Config(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_ignore_empty=True)
 
     bot_token: str = Field(default="", repr=False)
     bot_api_url: str = ""
@@ -19,7 +19,16 @@ class Config(BaseSettings):
         default="postgresql+asyncpg://unmarked:unmarked@127.0.0.1:5432/unmarked", repr=False
     )
     redis_url: str = Field(default="redis://127.0.0.1:6379/0", repr=False)
+    owner_telegram_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
     admin_ids: str = ""
+    admin_monitor_seconds: int = Field(30, ge=10, le=300)
+    admin_alert_cooldown: int = Field(1800, ge=60, le=86400)
+    admin_alert_min_samples: int = Field(10, ge=2, le=1000)
+    admin_alert_failure_percent: int = Field(35, ge=1, le=100)
+    admin_alert_latency_seconds: int = Field(120, ge=1, le=7200)
+    admin_alert_queue_size: int = Field(50, ge=1)
+    admin_alert_resource_percent: int = Field(90, ge=1, le=100)
+    admin_alert_disk_mb: int = Field(1024, ge=1)
     support_contact: str = ""
     max_links: int = Field(5, ge=1, le=20)
     max_attachments: int = Field(10, ge=1, le=30)
@@ -64,13 +73,19 @@ class Config(BaseSettings):
             not self.webhook_url.startswith("https://") or len(self.webhook_secret) < 24
         ):
             raise ValueError("WEBHOOK_URL needs HTTPS and WEBHOOK_SECRET needs at least 24 characters")
-        if any(not item.isdecimal() or int(item) < 1 for item in self.admin_ids.replace(",", " ").split()):
+        if any(
+            not item.isdecimal() or len(item) > 19 or not 0 < int(item) <= 2**63 - 1
+            for item in self.admin_ids.replace(",", " ").split()
+        ):
             raise ValueError("ADMIN_IDS must contain positive Telegram numeric user IDs")
         return self
 
     @property
     def admins(self) -> set[int]:
-        return {int(item) for item in self.admin_ids.replace(",", " ").split()}
+        if self.owner_telegram_id:
+            return {self.owner_telegram_id}
+        legacy = {int(item) for item in self.admin_ids.replace(",", " ").split()}
+        return legacy if len(legacy) == 1 else set()
 
     @property
     def extra_hosts(self) -> tuple[str, ...]:

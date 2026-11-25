@@ -598,17 +598,23 @@ def main():
             resource.setrlimit(resource.RLIMIT_FSIZE, (request["budget"], request["budget"]))
         result = process(request, work, Config())
     except Failure as exc:
-        result = {"error": exc.code.value}
+        result = {"error": exc.code.value, "stage": getattr(exc, "download_stage", "extractor")}
         if exc.retry_after:
             result["retry_after"] = exc.retry_after
-    except requests.Timeout:
-        result = {"error": Code.TIMEOUT.value}
-    except requests.RequestException:
-        result = {"error": Code.NETWORK.value}
+    except requests.Timeout as exc:
+        result = {"error": Code.TIMEOUT.value, "stage": getattr(exc, "download_stage", "extractor")}
+    except requests.RequestException as exc:
+        result = {"error": Code.NETWORK.value, "stage": getattr(exc, "download_stage", "extractor")}
     except OSError as exc:
-        result = {"error": (Code.DISK if exc.errno == 28 else Code.PROCESS).value}
+        result = {
+            "error": (Code.DISK if exc.errno == 28 else Code.PROCESS).value,
+            "stage": getattr(exc, "download_stage", "processor_io"),
+        }
     except Exception as exc:
-        result = {"error": extract_failure(str(exc)).code.value}
+        result = {
+            "error": extract_failure(str(exc)).code.value,
+            "stage": getattr(exc, "download_stage", "extractor"),
+        }
     print(json.dumps({**result, "timings": timings}), flush=True)
 
 
