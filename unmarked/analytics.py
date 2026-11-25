@@ -180,7 +180,7 @@ async def latency(repo):
             SELECT avg(duration) AS average,
                    percentile_cont(ARRAY[0.5, 0.95, 0.99]) WITHIN GROUP (ORDER BY duration) AS percentiles
             FROM (
-                SELECT (diagnostics->'timings'->>'total')::float AS duration
+                SELECT (diagnostics->'timings'->>'delivery_e2e')::float AS duration
                 FROM download_history WHERE outcome = 'success'
                       AND created_at >= now() - interval '24 hours'
             ) samples
@@ -199,11 +199,11 @@ async def recent_platforms(repo):
                 SELECT platform, count(*) FILTER (WHERE outcome = 'success' OR
                     (outcome = 'failed' AND error IN ('network','unavailable','timeout','rate','process')
                      AND coalesce(diagnostics->>'stage', 'extractor') IN
-                         ('metadata','download','extractor','short_redirect','resolve_link',
+                         ('metadata','download','download_headers','extractor','short_redirect','resolve_link',
                           'ffmpeg_subprocess','merge','processing'))) AS samples,
                        count(*) FILTER (WHERE outcome = 'failed' AND
                            coalesce(diagnostics->>'stage', 'extractor') IN
-                               ('metadata','download','extractor','short_redirect','resolve_link',
+                               ('metadata','download','download_headers','extractor','short_redirect','resolve_link',
                                 'ffmpeg_subprocess','merge','processing')
                            AND error IN ('network','unavailable','timeout','rate','process')) AS failed,
                        count(*) FILTER (WHERE outcome = 'failed' AND

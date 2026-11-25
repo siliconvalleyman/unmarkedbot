@@ -33,6 +33,16 @@ class Metrics:
             bucket = bisect_left(BOUNDS, max(0, seconds) * 1000)
             self.pending[f"time:{stage}:{bucket}"] += 1
 
+    def transfer(self, lane: str, size, seconds) -> None:
+        if (
+            type(size) in (int, float)
+            and 0 < size < 10**12
+            and type(seconds) in (int, float)
+            and 0 < seconds < 86400
+        ):
+            self.pending[f"bytes:{lane}"] += int(size)
+            self.pending[f"usec:{lane}"] += max(1, int(seconds * 1_000_000))
+
     def outcome(self, platform: str, success: bool, cached: bool = False) -> None:
         self.pending[f"platform:{platform}:{'ok' if success else 'failed'}"] += 1
         if success:
@@ -84,6 +94,9 @@ async def performance_summary(redis) -> str:
                     levels.append(str(BOUNDS[index]) if index < len(BOUNDS) else f">{BOUNDS[-1]}")
                     break
         lines.append(f"{label}  {' / '.join(levels)} · {count}")
+    for lane, title in (("cdn", "HTTP-источник"), ("telegram", "Multipart в Telegram")):
+        if duration := merged[f"usec:{lane}"]:
+            lines.append(f"{title} · {merged[f'bytes:{lane}'] / duration:.2f} МБ/с")
     hit, miss = merged["cache:hit"], merged["cache:miss"]
     if hit + miss:
         lines.append(admin_text("perf_cache", hit=hit, total=hit + miss, ratio=hit / (hit + miss)))

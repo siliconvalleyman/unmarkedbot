@@ -61,9 +61,9 @@ class Queue:
             await self.redis.zadd(READY, jobs, nx=True)
 
     @asynccontextmanager
-    async def admission(self, limit: int):
+    async def admission(self, limit: int, *, cached_key: str | None = None):
         reservation = uuid4().hex
-        if not await self.redis.eval(
+        admitted = await self.redis.eval(
             """
             local clock = redis.call('TIME')
             local now = tonumber(clock[1])
@@ -73,18 +73,21 @@ class Queue:
             if pending >= tonumber(ARGV[1]) then return 0 end
             redis.call('ZADD', KEYS[3], now + 120, ARGV[2])
             redis.call('EXPIRE', KEYS[3], 121)
+            if KEYS[4] and redis.call('EXISTS', KEYS[4]) == 1 then return 2 end
             return 1
             """,
-            3,
+            4 if cached_key else 3,
             READY,
             DELAYED,
             RESERVATIONS,
+            *([cached_key] if cached_key else []),
             limit,
             reservation,
-        ):
+        )
+        if not admitted:
             raise Failure(Code.BUSY)
         try:
-            yield
+            yield admitted == 2
         finally:
             with contextlib.suppress(RedisError, OSError, TimeoutError):
                 await self.redis.zrem(RESERVATIONS, reservation)

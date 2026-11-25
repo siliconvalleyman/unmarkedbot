@@ -4,7 +4,7 @@ import json
 import re
 import signal
 from collections.abc import Awaitable, Callable
-from time import perf_counter
+from time import perf_counter, time
 from typing import Any
 from uuid import uuid4
 
@@ -33,6 +33,7 @@ from unmarked.admin import router as admin_router
 from unmarked.admin import upsert_setting
 from unmarked.admin_auth import AdminAuthorization, owner_in_private_chat
 from unmarked.config import Config
+from unmarked.delivery_cache import DeliveryCache
 from unmarked.errors import Code, Failure, configure_logging, log
 from unmarked.i18n import ADMIN, COMMANDS, LANGUAGES, tr
 from unmarked.interface import (
@@ -51,7 +52,7 @@ from unmarked.monitor import Monitor
 from unmarked.queue import Queue
 from unmarked.repository import Repository
 from unmarked.telegram_io import bot_for, erase, status
-from unmarked.urls import Link, Mode, find_links, normalize
+from unmarked.urls import Link, Mode, find_links, needs_resolution, normalize
 
 ID = re.compile(r"^[0-9a-f]{32}$")
 router = Router(name="users")
@@ -198,11 +199,19 @@ async def submit(
     recognition_seconds: float | None = None,
 ):
     link = normalize(source, config.extra_hosts) if isinstance(source, str) else source
-    async with queue.admission(config.max_queued_jobs):
+    output = output or ("inspect" if link.mode == Mode.FORMATS else link.mode.value)
+    cached_key = None
+    if not replace and output != "inspect" and not needs_resolution(link):
+        cached_key = DeliveryCache(queue.redis, repo).source_key(link.url, link.platform, output)
+    async with queue.admission(config.max_queued_jobs, cached_key=cached_key) as cached:
         job_id = uuid4().hex
         view = progress(lang, job_id, "processing")
-        status_message = message if replace else await view.send(message)
+        status_message = message if replace else None if cached else await view.send(message)
         presentation: dict[str, str | bool | float] = {}
+        if cached:
+            presentation["instant"] = True
+        if arrived_at is not None:
+            presentation["received_at"] = time() - (perf_counter() - arrived_at)
         if recognition_seconds is not None:
             presentation["recognition_seconds"] = round(recognition_seconds, 6)
         if source_message:
@@ -212,19 +221,19 @@ async def submit(
             presentation["manual_retry"] = True
         if exclude_format:
             presentation["exclude_format"] = exclude_format
-        if metrics is not None and arrived_at is not None:
+        if metrics is not None and arrived_at is not None and status_message is not None:
             metrics.observe("ack", perf_counter() - arrived_at)
         try:
             job = await repo.submit(
                 message.chat.id,
                 link,
-                status_message.message_id,
+                status_message.message_id if status_message else None,
                 output,
                 job_id=job_id,
                 presentation=presentation or None,
             )
         except Failure as exc:
-            if replace:
+            if replace or status_message is None:
                 raise
             if message.bot:
                 await status(
@@ -236,7 +245,7 @@ async def submit(
                 )
             return
         except (SQLAlchemyError, RedisError, OSError, TimeoutError):
-            if replace:
+            if replace or status_message is None:
                 raise
             if message.bot:
                 await status(
@@ -393,8 +402,8 @@ async def links(
                 config,
                 repo,
                 queue,
-                metrics=metrics,
-                arrived_at=arrived_at if len(seen) == 1 else None,
+                metrics=metrics if len(seen) == 1 else None,
+                arrived_at=arrived_at,
                 source_message=str(message.message_id) if len(urls) > 1 else None,
                 recognition_seconds=recognition_seconds,
             )

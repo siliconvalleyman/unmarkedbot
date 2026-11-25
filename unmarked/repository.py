@@ -59,6 +59,14 @@ SELECT id FROM finished
 """).bindparams(bindparam("delivered", type_=JSON), bindparam("diagnostics", type_=JSON))
 
 
+VERIFIED_CACHE = text("""
+SELECT a.media_id, least(a.expires_at, a.verified_until), c.files
+FROM media_aliases a
+JOIN media_cache c ON c.key = encode(sha256(:prefix || convert_to(a.media_id, 'UTF8') || :suffix), 'hex')
+WHERE a.key = :source AND a.expires_at > now() AND a.verified_until > now() AND c.expires_at > now()
+""")
+
+
 def queue_paused():
     return select(Setting.name).where(Setting.name == "queue_pause").exists()
 
@@ -226,7 +234,11 @@ class Repository:
             await self.allowed(db, user, job.platform)
             job.output = output
             job.status_message = message_id
-            job.metadata_json = {**(job.metadata_json or {}), "caption": caption}
+            job.metadata_json = {
+                **(job.metadata_json or {}),
+                "caption": caption,
+                "received_at": now().timestamp(),
+            }
             job.state = "queued"
             job.available_at = now()
             job.queued_at = job.available_at
@@ -234,28 +246,64 @@ class Repository:
             job.attempt = 0
             return job
 
-    async def claim(self, job_id: str, owner: str) -> Job | None:
+    def claim_statement(self, job_id: str, owner: str):
         current = now()
+        return (
+            update(Job)
+            .where(
+                Job.id == job_id,
+                or_(
+                    (Job.state == "queued") & (Job.available_at <= current) & ~queue_paused(),
+                    (Job.state == "running") & or_(Job.lease_until.is_(None), Job.lease_until <= current),
+                ),
+            )
+            .values(
+                state="running",
+                attempt=Job.attempt + 1,
+                lease_owner=owner,
+                lease_until=current + timedelta(seconds=self.config.lease_seconds),
+                deadline_at=func.coalesce(
+                    Job.deadline_at, current + timedelta(seconds=self.config.job_timeout)
+                ),
+            )
+        )
+
+    async def claim(self, job_id: str, owner: str) -> Job | None:
         async with self.sessions.begin() as db:
-            return await db.scalar(
-                update(Job)
-                .where(
-                    Job.id == job_id,
-                    or_(
-                        (Job.state == "queued") & (Job.available_at <= current) & ~queue_paused(),
-                        (Job.state == "running") & or_(Job.lease_until.is_(None), Job.lease_until <= current),
-                    ),
+            return await db.scalar(self.claim_statement(job_id, owner).returning(Job))
+
+    async def claim_for_delivery(self, job_id: str, owner: str) -> tuple[Job, str, Code | None] | None:
+        language = select(UserSetting.language).where(UserSetting.user_id == Job.user_id).correlate(Job)
+        banned = select(User.banned).where(User.id == Job.user_id).correlate(Job)
+        enabled = select(Platform.enabled).where(Platform.name == Job.platform).correlate(Job)
+        async with self.sessions.begin() as db:
+            row = (
+                await db.execute(
+                    self.claim_statement(job_id, owner).returning(
+                        Job, language.scalar_subquery(), banned.scalar_subquery(), enabled.scalar_subquery()
+                    )
                 )
-                .values(
-                    state="running",
-                    attempt=Job.attempt + 1,
-                    lease_owner=owner,
-                    lease_until=current + timedelta(seconds=self.config.lease_seconds),
-                    deadline_at=func.coalesce(
-                        Job.deadline_at, current + timedelta(seconds=self.config.job_timeout)
-                    ),
+            ).one_or_none()
+        if row is None:
+            return None
+        job, lang, blocked, available = row
+        denial = Code.BANNED if blocked else Code.DISABLED if available is False else None
+        return job, lang or "ru", denial
+
+    async def attach_status(self, job_id: str, message_id: int, *, owner: str | None = None) -> bool:
+        condition = (
+            (Job.state == "running") & (Job.lease_owner == owner) & Job.cancel_requested.is_(False)
+            if owner is not None
+            else (Job.state == "failed")
+        )
+        async with self.sessions.begin() as db:
+            return bool(
+                await db.scalar(
+                    update(Job)
+                    .where(Job.id == job_id, Job.status_message.is_(None), condition)
+                    .values(status_message=message_id)
+                    .returning(Job.id)
                 )
-                .returning(Job)
             )
 
     async def owned(self, db: AsyncSession, job_id: str, owner: str) -> Job:
@@ -459,6 +507,14 @@ class Repository:
         }
         stmt = insert(Alias).values(key=digest(source), **values)
         await db.execute(stmt.on_conflict_do_update(index_elements=[Alias.key], set_=values))
+
+    async def verified_cache(self, source: str, prefix: bytes, suffix: bytes):
+        async with self.sessions() as db:
+            return (
+                await db.execute(
+                    VERIFIED_CACHE, {"source": digest(source), "prefix": prefix, "suffix": suffix}
+                )
+            ).one_or_none()
 
     async def cache(self, key: str) -> list[dict] | None:
         async with self.sessions() as db:

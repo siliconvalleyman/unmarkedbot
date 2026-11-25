@@ -178,7 +178,7 @@ def platform_cases(root, runs):
             patch.object(media_child, "gallery_items", gallery),
             patch.object(media_child, "anonymous_http", session),
             patch.object(transcode, "execute", timed_execute),
-            patch.object(media_child, "http_parts", urlsplit),
+            patch.object(media_child, "http_parts", lambda url: (urlsplit(url), "127.0.0.1")),
             patch.object(Path, "open", timed_open),
         ):
             for name, url in PLATFORMS.items():

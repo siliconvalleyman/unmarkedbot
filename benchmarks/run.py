@@ -43,8 +43,9 @@ def quantiles(samples):
 
 
 class Fixtures:
-    def __init__(self, spool):
+    def __init__(self, spool, ack_ms=0):
         self.spool = spool
+        self.ack_delay = ack_ms / 1000
         self.started = {}
         self.acks = {}
         self.delivered = {}
@@ -72,7 +73,7 @@ class Fixtures:
 
     async def telegram(self, bot, method, timeout=None):
         self.stats["telegram_requests"] += 1
-        await asyncio.sleep(0.003)
+        await asyncio.sleep(0.003 + (self.ack_delay if isinstance(method, SendMessage) else 0))
         chat = getattr(method, "chat_id", None)
         if isinstance(method, SendMessage) and chat in self.started:
             self.acks.setdefault(chat, time.perf_counter() - self.started[chat])
@@ -151,12 +152,13 @@ async def measure(repo, dp, bot, fixtures, query_count, count, mode):
             ingress.cancel()
             await asyncio.gather(ingress, return_exceptions=True)
     elapsed = time.perf_counter() - start
-    if states["success"] != count or len(fixtures.delivered) != count or len(fixtures.acks) != count:
+    if states["success"] != count or len(fixtures.delivered) != count:
         raise RuntimeError(f"Incomplete {mode}/{count} workload: {states}")
     return {
         "users": count,
         "mode": mode,
-        "ack": quantiles(fixtures.acks.values()),
+        "ack": quantiles(fixtures.acks.values()) if fixtures.acks else None,
+        "acknowledgements": len(fixtures.acks),
         "delivery": quantiles(fixtures.delivered.values()),
         "seconds": round(elapsed, 3),
         "jobs_per_second": round(count / elapsed, 1),
@@ -174,7 +176,7 @@ async def main(args):
             "Use disposable PostgreSQL and Redis services with database suffix _test and Redis DB 15."
         )
     with TemporaryDirectory() as temp:
-        fixtures = Fixtures(Path(temp))
+        fixtures = Fixtures(Path(temp), args.ack_ms)
         app = web.Application()
         app.router.add_post("/attempt/{attempt}", fixtures.processor)
 
@@ -242,5 +244,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--users", nargs="+", type=int, default=[10, 50, 100, 500])
     parser.add_argument("--port", type=int, default=18093)
+    parser.add_argument("--ack-ms", type=float, default=0)
     parser.add_argument("--shared", action="store_true")
     asyncio.run(main(parser.parse_args()))

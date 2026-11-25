@@ -33,12 +33,19 @@ class DeliveryCache:
         self.namespace = repo.config.bot_token.partition(":")[0] or "default"
 
     def request_key(self, job) -> str:
+        return self.source_key(job.url, job.platform, job.output)
+
+    def source_key(self, url: str, platform: str, output: str) -> str:
+        transport = str(self.repo.config.upload_bytes) if output in ("auto", "inspect") else ""
+        return f"unmarked:hot:{self.namespace}:" + digest(platform, url, output, transport)
+
+    def file_key_parts(self, job) -> tuple[str, str]:
         transport = str(self.repo.config.upload_bytes) if job.output in ("auto", "inspect") else ""
-        return f"unmarked:hot:{self.namespace}:" + digest(job.platform, job.url, job.output, transport)
+        return "\0".join(("2", self.namespace, job.platform)), "\0".join((job.output, transport))
 
     def file_key(self, job, media_id: str) -> str:
-        transport = str(self.repo.config.upload_bytes) if job.output in ("auto", "inspect") else ""
-        return digest("2", self.namespace, job.platform, media_id, job.output, transport)
+        prefix, suffix = self.file_key_parts(job)
+        return digest(prefix, media_id, suffix)
 
     async def document(self, key: str) -> dict | None:
         try:
@@ -77,12 +84,13 @@ class DeliveryCache:
     async def lookup(self, job) -> tuple[str, list[dict]] | None:
         if hit := await self.hot(job):
             return hit
-        verified = await self.repo.verified_media(job.url)
+        prefix, suffix = self.file_key_parts(job)
+        # Match the existing NUL-delimited SHA-256 keys without rebuilding legacy rows.
+        verified = await self.repo.verified_cache(job.url, prefix.encode() + b"\0", b"\0" + suffix.encode())
         if not verified:
             return None
-        media_id, expires = verified
-        files = await self.repo.cache(self.file_key(job, media_id))
-        if not files:
+        media_id, expires, files = verified
+        if not valid_files(files):
             return None
         await self.remember(job, media_id, files, expires.timestamp())
         return media_id, files

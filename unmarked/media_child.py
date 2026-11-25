@@ -121,6 +121,8 @@ def fetch(session, url: str, target: Path, ceiling: int, *, progress: Path | Non
                             updated, sampled_bytes = current, count
                 if not count or (total and count != total):
                     raise requests.exceptions.ChunkedEncodingError()
+                if (timings := TIMINGS.get()) is not None:
+                    timings["http_payload_bytes"] = timings.get("http_payload_bytes", 0) + count
                 return response.headers.get("Content-Type", "").partition(";")[0].lower()
         except (
             requests.exceptions.ConnectionError,
@@ -139,9 +141,9 @@ def media_response(session, url: str, offset: int, validator: str | None):
         headers.update({"Range": f"bytes={offset}-", "If-Range": validator})
     for _ in range(8):
         parts, _ = http_parts(url)
-        with session.get(
-            url, stream=True, timeout=(6, 14), allow_redirects=False, headers=headers
-        ) as response:
+        with phase("download_headers"):
+            incoming = session.get(url, stream=True, timeout=(6, 14), allow_redirects=False, headers=headers)
+        with incoming as response:
             location = response.headers.get("Location")
             if response.status_code in (301, 302, 303, 307, 308) and location:
                 url = urljoin(url, location)

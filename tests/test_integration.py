@@ -1098,3 +1098,88 @@ async def test_command_scopes_rotate_and_retired_broadcasts_are_not_claimed(serv
     await register(bot, disabled, repo)
     assert {call.kwargs["scope"].chat_id for call in bot.delete_my_commands.await_args_list} == {910}
     assert all("scope" not in call.kwargs for call in bot.set_my_commands.await_args_list)
+
+
+async def test_instant_file_id_delivery_respects_access_and_recovers_a_stale_hit(
+    services, telegram_ui, monkeypatch
+):
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import SendMessage, SendPhoto
+    from aiohttp import ClientSession
+    from sqlalchemy import select
+
+    from unmarked.admin import apply_change
+    from unmarked.models import History
+    from unmarked.worker import Worker
+
+    repo, queue = services
+    ui = telegram_ui
+    async with ClientSession() as http:
+        monkeypatch.setattr(http, "delete", MagicMock())
+        worker = Worker(repo.config, repo, queue, ui.bot, http)
+        extraction = AsyncMock(
+            return_value={
+                "media_id": "canonical-media",
+                "files": [{"kind": "photo", "path": "media-0.jpg", "size": 100}],
+            }
+        )
+        monkeypatch.setattr(worker, "request", extraction)
+        await ui.feed(920, OTHER)
+        await worker.run_one(await queue.next())
+        assert extraction.await_count == 1
+
+        ui.calls.clear()
+        await ui.feed(921, OTHER)
+        warm = await queue.next()
+        assert (await repo.job(warm)).status_message is None
+        await worker.run_one(warm)
+        assert [type(call) for call in ui.calls] == [SendPhoto]
+        assert isinstance(ui.calls[0].photo, str)
+        async with repo.sessions() as db:
+            history = await db.scalar(select(History).where(History.job_id == warm))
+            assert history.cache_hit and history.diagnostics["timings"]["delivery_e2e"] > 0
+
+        await apply_change(repo, 909, "maintenance", True)
+        ui.calls.clear()
+        await ui.feed(922, OTHER)
+        assert len(ui.calls) == 1 and isinstance(ui.calls[0], SendMessage)
+        assert "обслуживан" in ui.calls[0].text.lower()
+        assert await queue.counts() == 0
+        await apply_change(repo, 909, "maintenance", False)
+
+        real_send = ui.bot.send_photo
+
+        async def reject_stale_once(chat, media, **kwargs):
+            if isinstance(media, str):
+                raise TelegramBadRequest(
+                    method=SendPhoto(chat_id=chat, photo=media), message="wrong file identifier"
+                )
+            return await real_send(chat, media, **kwargs)
+
+        monkeypatch.setattr(ui.bot, "send_photo", reject_stale_once)
+        ui.calls.clear()
+        await ui.feed(923, OTHER)
+        stale = await queue.next()
+        assert (await repo.job(stale)).status_message is None
+        await worker.run_one(stale)
+        recovered = await repo.job(stale)
+        assert recovered.state == "success" and recovered.status_message is not None
+        assert any(isinstance(call, SendMessage) for call in ui.calls)
+        assert extraction.await_count == 2
+
+        async def telegram_unavailable(chat, media, **kwargs):
+            raise Failure(Code.UPLOAD)
+
+        monkeypatch.setattr(ui.bot, "send_photo", telegram_unavailable)
+        repo.config.max_attempts = 1
+        await ui.feed(924, OTHER)
+        failed = await queue.next()
+        await worker.run_one(failed)
+        failed_job = await repo.job(failed)
+        assert failed_job.state == "failed" and failed_job.status_message is not None
+        retry_button = f"r:{failed}"
+        assert retry_button in ui.buttons(924, failed_job.status_message)
+        await ui.feed(924, data=retry_button, message_id=failed_job.status_message)
+        retry = await queue.next()
+        replay = await repo.job(retry)
+        assert replay.user_id == 924 and replay.status_message == failed_job.status_message

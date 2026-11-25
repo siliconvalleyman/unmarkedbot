@@ -107,17 +107,16 @@ class Worker:
 
     async def run_attempt(self, job_id: str, trace: Trace):
         owner = uuid4().hex
-        job = await self.repo.claim(job_id, owner)
-        if not job:
+        claimed = await self.repo.claim_for_delivery(job_id, owner)
+        if claimed is None:
             return
+        job, lang, denial = claimed
         self.metrics.observe("queue", (now() - job.available_at).total_seconds())
         recognition = (job.metadata_json or {}).get("recognition_seconds")
         if isinstance(recognition, (int, float)):
             trace.add("url_parse", recognition)
-        lang = "ru"
         delay = 0.0
         try:
-            lang, denial = await self.repo.worker_access(job.user_id, job.platform)
             if denial:
                 raise Failure(denial)
             if job.cancel_requested:
@@ -239,9 +238,10 @@ class Worker:
             caption=bool((job.metadata_json or {}).get("caption")),
         )
 
-    async def failure_status(self, job, lang: str, code: Code):
+    async def failure_status(self, job, lang: str, code: Code, *, notify_without_status: bool = False):
         retry = reformat = False
-        if job.status_message and job.url and code in RETRYABLE | {Code.SIZE, Code.FORMAT}:
+        instant = bool((job.metadata_json or {}).get("instant"))
+        if (job.status_message or instant) and job.url and code in RETRYABLE | {Code.SIZE, Code.FORMAT}:
             with contextlib.suppress(RedisError, OSError, TimeoutError, Failure):
                 link = normalize(job.url, self.config.extra_hosts)
                 choices = (job.metadata_json or {}).get("choices", [])
@@ -267,16 +267,26 @@ class Worker:
                             ex=self.config.menu_minutes * 60,
                         )
                     retry, reformat = requested
-        await status(
-            self.bot,
-            job.user_id,
-            job.status_message,
-            download_error(
-                lang, code, job.id, retry=retry, reformat=reformat, limit=self.config.upload_bytes
-            ),
-            terminal=True,
-            caption=bool((job.metadata_json or {}).get("caption")),
+        view = download_error(
+            lang, code, job.id, retry=retry, reformat=reformat, limit=self.config.upload_bytes
         )
+        if (instant or notify_without_status) and job.status_message is None and code != Code.CANCELLED:
+            with contextlib.suppress(TelegramAPIError, TimeoutError):
+                notice = await self.bot.send_message(
+                    job.user_id, view.text, reply_markup=view.markup, parse_mode="HTML"
+                )
+                if retry or reformat:
+                    await self.repo.attach_status(job.id, notice.message_id)
+        else:
+            await status(
+                self.bot,
+                job.user_id,
+                job.status_message,
+                view,
+                terminal=True,
+                caption=bool((job.metadata_json or {}).get("caption")),
+                fallback_caption=True,
+            )
 
     async def schedule(self, job, due: float) -> None:
         with contextlib.suppress(RedisError, OSError, TimeoutError):
@@ -307,7 +317,9 @@ class Worker:
         try:
             hit = await self.cache.lookup(job)
         finally:
-            self.metrics.observe("cache_lookup", perf_counter() - started)
+            elapsed = perf_counter() - started
+            self.metrics.observe("cache_lookup", elapsed)
+        self.metrics.observe("cache_hit_lookup" if hit else "cache_miss_lookup", elapsed)
         if (trace := CURRENT.get()) is not None:
             if hit:
                 trace.cache_hits += 1
@@ -315,7 +327,23 @@ class Worker:
                 trace.cache_misses += 1
         if hit and await self.deliver_cached(job, owner, lang, *hit):
             return
+        if (job.metadata_json or {}).get("instant") and job.status_message is None:
+            await self.restore_progress(job, owner, lang)
         await self.download_or_join(job, owner, lang)
+
+    async def restore_progress(self, job, owner, lang):
+        view = progress(lang, job.id, "processing")
+        with contextlib.suppress(TelegramAPIError, TimeoutError):
+            async with asyncio.timeout(0.8):
+                message = await self.bot.send_message(
+                    job.user_id, view.text, reply_markup=view.markup, parse_mode="HTML"
+                )
+            try:
+                if await self.repo.attach_status(job.id, message.message_id, owner=owner):
+                    job.status_message = message.message_id
+            finally:
+                if job.status_message is None:
+                    await erase(self.bot, job.user_id, message.message_id)
 
     async def wait_follower(self, pending: asyncio.Event) -> None:
         if self.follower_slots.locked():
@@ -443,7 +471,9 @@ class Worker:
                 done, _ = await asyncio.wait([request], timeout=PROGRESS_INTERVAL)
                 if done:
                     result = request.result()
-                    for stage, seconds in result.get("timings", {}).items():
+                    timings = result.get("timings", {})
+                    self.metrics.transfer("cdn", timings.get("http_payload_bytes"), timings.get("download"))
+                    for stage, seconds in timings.items():
                         if isinstance(seconds, (float, int)):
                             self.metrics.observe(stage, seconds)
                     if "error" in result:
@@ -567,19 +597,21 @@ class Worker:
             raise Failure(Code.CANCELLED)
 
     @contextlib.contextmanager
-    def measure_upload(self):
+    def measure_upload(self, payload_bytes: int = 0):
         started = perf_counter()
         timings: dict[str, float] = {}
         try:
             yield timings
+            self.metrics.transfer("telegram", payload_bytes, perf_counter() - started)
         finally:
-            self.metrics.observe("upload", perf_counter() - started)
+            elapsed = perf_counter() - started
+            self.metrics.observe("upload", elapsed)
             for stage, elapsed in timings.items():
                 self.metrics.observe(stage, elapsed)
 
     async def deliver_batch(self, job, owner, items, folder):
         await self.wait_to_send(job, owner, items, folder)
-        with self.measure_upload() as timings:
+        with self.measure_upload(sum(item["size"] for item in items) if folder else 0) as timings:
             return await send_group(self.bot, job.user_id, items, folder, self.config.upload_bytes, timings)
 
     async def record_delivery(self, job, owner, receipts, checkpoint):
@@ -599,7 +631,7 @@ class Worker:
                         ex=self.config.cache_days * 86400,
                     )
                 markup = keyboard([[action(lang, "convert", f"m:{job.id}")]])
-        with self.measure_upload() as timings:
+        with self.measure_upload(item["size"] if folder else 0) as timings:
             _, receipt = await send_item(
                 self.bot,
                 job.user_id,
@@ -620,6 +652,12 @@ class Worker:
             trace.add("total", elapsed)
             if cached:
                 trace.saved_bytes = sum(item.get("size", 0) or 0 for item in job.delivered)
+        received_at = (job.metadata_json or {}).get("received_at")
+        if isinstance(received_at, (int, float)):
+            delivery = time() - received_at
+            if delivery >= 0:
+                self.metrics.observe("delivery_e2e", delivery)
+                self.metrics.observe("delivery_cached" if cached else "delivery_fresh", delivery)
         diagnostic = trace.document() if trace is not None else None
         if cached:
             await self.repo.finish_cached(job.id, owner, job.delivered, diagnostic)
@@ -715,14 +753,7 @@ class Worker:
                     await self.queue.discard([job.id for job, _ in expired])
                 await asyncio.gather(
                     *(
-                        status(
-                            self.bot,
-                            job.user_id,
-                            job.status_message,
-                            download_error(lang, Code.TIMEOUT),
-                            terminal=True,
-                            fallback_caption=True,
-                        )
+                        self.failure_status(job, lang, Code.TIMEOUT, notify_without_status=True)
                         for job, lang in expired
                     )
                 )
