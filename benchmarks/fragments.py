@@ -63,7 +63,7 @@ def main():
         results = []
         checksums = set()
         try:
-            for fragments in (1, 3):
+            for fragments in (1, 3, 6):
                 samples = []
                 for index in range(5):
                     output = root / f"result-{fragments}-{index}.ts"

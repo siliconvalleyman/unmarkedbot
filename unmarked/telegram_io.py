@@ -4,6 +4,7 @@ import os
 import re
 import stat
 from pathlib import Path
+from time import perf_counter
 
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -90,13 +91,14 @@ async def remove_buttons(bot: Bot, chat: int, message_id: int | None) -> None:
 
 
 class SpoolInput(InputFile):
-    def __init__(self, folder: Path, name: str, limit: int):
+    def __init__(self, folder: Path, name: str, limit: int, timings: dict[str, float] | None = None):
         if not FILE_NAME.fullmatch(name):
             raise Failure(Code.PROCESS)
         super().__init__(name, chunk_size=256 * 1024)
         self.folder = folder
         self.name = name
         self.limit = limit
+        self.timings = timings
 
     def open_checked(self):
         fd = None
@@ -133,7 +135,15 @@ class SpoolInput(InputFile):
             raise
         sent = 0
         try:
-            while chunk := await asyncio.to_thread(file.read, self.chunk_size):
+            while True:
+                started = perf_counter()
+                chunk = await asyncio.to_thread(file.read, self.chunk_size)
+                if self.timings is not None:
+                    self.timings["upload_disk_read"] = (
+                        self.timings.get("upload_disk_read", 0.0) + perf_counter() - started
+                    )
+                if not chunk:
+                    break
                 sent += len(chunk)
                 if sent > self.limit:
                     raise Failure(Code.SIZE)
@@ -151,9 +161,10 @@ async def send_item(
     *,
     markup: InlineKeyboardMarkup | None = None,
     caption: str | None = None,
+    timings: dict[str, float] | None = None,
 ) -> tuple[Message, dict]:
     kind = item["kind"]
-    value = SpoolInput(folder, item["path"], limit) if folder else item["id"]
+    value = SpoolInput(folder, item["path"], limit, timings) if folder else item["id"]
     if kind == "video":
         thumb = item.get("thumbnail")
         message = await bot.send_video(
@@ -163,7 +174,7 @@ async def send_item(
             width=item.get("width"),
             height=item.get("height"),
             duration=item.get("duration"),
-            thumbnail=SpoolInput(folder, thumb, 200_000) if folder and thumb else None,
+            thumbnail=SpoolInput(folder, thumb, 200_000, timings) if folder and thumb else None,
             caption=caption,
             reply_markup=markup,
         )

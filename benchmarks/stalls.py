@@ -146,6 +146,20 @@ async def delivery_cases(config, report):
                     await submit(107, seed)
                     await wait_for_completion([107])
                     record("warm_with_slow_status_edit", 107)
+                    await submit(108, "https://fixture.example/cold/new.jpg")
+                    await wait_for_completion([108])
+                    record("cold_with_slow_status_edit", 108)
+                    fixtures.slow_status = False
+                    fixtures.first_cold.clear()
+                    shared = [109, 110, 111]
+                    await asyncio.gather(
+                        *(submit(user, "https://fixture.example/slow/shared.jpg") for user in shared)
+                    )
+                    await asyncio.wait_for(fixtures.first_cold.wait(), timeout=3)
+                    await asyncio.sleep(0.15)
+                    await submit(112, "https://fixture.example/cold/unrelated.jpg")
+                    await wait_for_completion([112, *shared])
+                    record("cold_behind_three_same_url", 112)
                 finally:
                     worker.stop.set()
                     await runner
@@ -224,7 +238,7 @@ async def main(port):
         bot_token="12345:benchmark-only",
         generic_hosts="fixture.example",
         processor_url=f"http://127.0.0.1:{port}",
-        worker_concurrency=1,
+        worker_concurrency=2,
         delivery_concurrency=4,
         update_concurrency=4,
         media_sends_per_second=1000,

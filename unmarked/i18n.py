@@ -74,6 +74,18 @@ METRIC_LABELS = {
     "upload": "Доставка в Telegram",
     "upload_wait": "Ожидание отправки в Telegram",
     "total": "Доставка целиком",
+    "loop_lag": "Задержка цикла событий",
+    "url_parse": "Разбор ссылок",
+    "resolve_link": "Переход по ссылке",
+    "extractor_boot": "Запуск загрузчика",
+    "cache_lookup": "Поиск в кэше",
+    "child_boot": "Запуск обработчика",
+    "ffprobe_subprocess": "Проверка медиапотоков",
+    "ffmpeg_subprocess": "Обработка FFmpeg",
+    "disk_write_io": "Запись медиапотока",
+    "disk_move": "Перемещение готового файла",
+    "disk_checks": "Проверка диска",
+    "upload_disk_read": "Чтение файлов для отправки",
 }
 
 BROADCAST_STATES = {

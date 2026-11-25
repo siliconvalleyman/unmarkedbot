@@ -61,6 +61,9 @@ class Worker:
         self.cache = DeliveryCache(queue.redis, repo)
         self.processing = asyncio.Semaphore(config.worker_concurrency)
         self.cold_slots = asyncio.Semaphore(max(1, config.delivery_concurrency - 1))
+        self.follower_slots = asyncio.Semaphore(
+            max(0, config.delivery_concurrency - config.worker_concurrency - 1)
+        )
         self.inflight: dict[str, asyncio.Event] = {}
         self.metrics = Metrics(queue.redis)
 
@@ -205,33 +208,54 @@ class Worker:
         if job.output == "inspect":
             key = self.cache.request_key(job) + ":menu"
             cached = await self.cache.document(key)
-            if cached:
-                await self.show_menu(job, owner, lang, None, cached)
-                return
-            if self.cold_slots.locked():
-                raise ColdLaneFull
-            async with self.cold_slots:
-                async with self.queue.wait_lock(digest(key), self.config.inspection_timeout):
-                    cached = await self.cache.document(key)
-                    if not cached:
-                        await self.process(job, owner, lang)
-                        return
+            deadline = asyncio.get_running_loop().time() + self.config.inspection_timeout
+            while not cached:
+                if pending := self.inflight.get(key):
+                    await asyncio.wait_for(
+                        self.wait_follower(pending), deadline - asyncio.get_running_loop().time()
+                    )
+                else:
+                    async with self.cold_leader(key):
+                        async with self.queue.wait_lock(digest(key), self.config.inspection_timeout):
+                            cached = await self.cache.document(key)
+                            if not cached:
+                                await self.process(job, owner, lang)
+                                return
+                cached = cached or await self.cache.document(key)
             await self.show_menu(job, owner, lang, None, cached)
             return
+        started = perf_counter()
         hit = await self.cache.lookup(job)
+        self.metrics.observe("cache_lookup", perf_counter() - started)
         if hit and await self.deliver_cached(job, owner, lang, *hit):
             return
+        await self.download_or_join(job, owner, lang)
+
+    async def wait_follower(self, pending: asyncio.Event) -> None:
+        if self.follower_slots.locked():
+            raise ColdLaneFull
+        self.metrics.count("coalesced")
+        async with self.follower_slots:
+            await pending.wait()
+
+    @contextlib.asynccontextmanager
+    async def cold_leader(self, key: str):
         if self.cold_slots.locked():
             raise ColdLaneFull
-        async with self.cold_slots:
-            await self.download_or_join(job, owner, lang)
+        done = self.inflight[key] = asyncio.Event()
+        try:
+            async with self.cold_slots:
+                yield
+        finally:
+            self.inflight.pop(key, None)
+            done.set()
 
     async def download_or_join(self, job, owner: str, lang: str) -> None:
         key = self.cache.request_key(job)
         deadline = asyncio.get_running_loop().time() + min(
             self.config.download_timeout + self.config.telegram_timeout, 600
         )
-        hit = await self.cache.hot(job)
+        hit = None
         delay = 0.04
         manual_retry = bool((job.metadata_json or {}).get("manual_retry"))
         while True:
@@ -242,12 +266,11 @@ class Worker:
                 if negative and negative.get("error") in (Code.NETWORK, Code.TIMEOUT):
                     raise Failure(Code(negative["error"]))
             if pending := self.inflight.get(key):
-                self.metrics.count("coalesced")
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(pending.wait(), deadline - asyncio.get_running_loop().time())
+                await asyncio.wait_for(
+                    self.wait_follower(pending), deadline - asyncio.get_running_loop().time()
+                )
             else:
-                completed = self.inflight[key] = asyncio.Event()
-                try:
+                async with self.cold_leader(key):
                     async with self.queue.lock(digest(key), 50) as acquired:
                         if acquired:
                             hit = await self.cache.lookup(job)
@@ -255,9 +278,6 @@ class Worker:
                                 await self.process(job, owner, lang)
                                 return
                             continue
-                finally:
-                    self.inflight.pop(key, None)
-                    completed.set()
                 await asyncio.sleep(delay)
                 delay = min(0.25, delay * 2)
             if asyncio.get_running_loop().time() >= deadline:
@@ -427,8 +447,17 @@ class Worker:
         return None
 
     async def deliver(self, job, owner, items, folder, lang):
-        if folder is not None:
-            await self.progress_status(job, lang, "uploading")
+        uploading = None
+        if folder is not None and job.status_message:
+            uploading = asyncio.create_task(self.progress_status(job, lang, "uploading"))
+        try:
+            await self.deliver_items(job, owner, items, folder, lang)
+        finally:
+            if uploading:
+                uploading.cancel()
+                await asyncio.gather(uploading, return_exceptions=True)
+
+    async def deliver_items(self, job, owner, items, folder, lang):
         if len(job.delivered) > len(items):
             raise Failure(Code.UNAVAILABLE)
         for index, item in enumerate(items):
@@ -454,6 +483,7 @@ class Worker:
                         )
                     markup = keyboard([[action(lang, "convert", f"m:{job.id}")]])
             started = perf_counter()
+            timings: dict[str, float] = {}
             try:
                 caption = tr(lang, "done") if index == len(items) - 1 else None
                 _, file_id = await send_item(
@@ -464,9 +494,12 @@ class Worker:
                     self.config.upload_bytes,
                     markup=markup,
                     caption=caption,
+                    timings=timings,
                 )
             finally:
                 self.metrics.observe("upload", perf_counter() - started)
+                for stage, elapsed in timings.items():
+                    self.metrics.observe(stage, elapsed)
             job.delivered = [*job.delivered, file_id]
             if index < len(items) - 1:
                 await self.repo.media_checkpoint(job.id, owner, job.delivered)

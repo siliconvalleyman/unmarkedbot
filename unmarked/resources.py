@@ -16,6 +16,8 @@ class Resources:
 
 def resources(root: Path = Path("/sys/fs/cgroup")) -> Resources:
     cores = float(os.cpu_count() or 1)
+    if os.name == "nt":
+        return windows_resources(cores)
     memory = limit = cpu = None
     received = None
     try:
@@ -41,6 +43,22 @@ def resources(root: Path = Path("/sys/fs/cgroup")) -> Resources:
     except (OSError, ValueError, IndexError):
         pass
     return Resources(cores, memory, limit, cpu, time.monotonic(), received)
+
+
+def windows_resources(cores: float) -> Resources:
+    import ctypes
+    from ctypes import POINTER, byref, c_ulong, c_ulonglong, cast, sizeof
+
+    kernel32 = getattr(ctypes, "windll").kernel32
+    memory = (c_ulonglong * 8)()
+    cast(memory, POINTER(c_ulong))[0] = sizeof(memory)
+    limit = used = cpu = None
+    if kernel32.GlobalMemoryStatusEx(byref(memory)):
+        limit, used = memory[1], memory[1] - memory[2]
+    idle, kernel, user = c_ulonglong(), c_ulonglong(), c_ulonglong()
+    if kernel32.GetSystemTimes(byref(idle), byref(kernel), byref(user)):
+        cpu = (kernel.value + user.value - idle.value) // 10
+    return Resources(cores, used, limit, cpu, time.monotonic())
 
 
 def headroom(

@@ -1,5 +1,4 @@
 from datetime import UTC, datetime, timedelta
-from hashlib import sha256
 from uuid import uuid4
 
 from sqlalchemy import JSON, bindparam, delete, func, or_, select, text, update
@@ -21,6 +20,7 @@ from unmarked.models import (
     UserSetting,
 )
 from unmarked.urls import Link, Mode
+from unmarked.urls import digest as digest
 
 ACTIVE = ("queued", "running", "waiting")
 TERMINAL = ("success", "failed", "cancelled")
@@ -60,10 +60,6 @@ SELECT id FROM finished
 
 def now() -> datetime:
     return datetime.now(UTC)
-
-
-def digest(*parts: str) -> str:
-    return sha256("\x00".join(parts).encode()).hexdigest()
 
 
 class Repository:

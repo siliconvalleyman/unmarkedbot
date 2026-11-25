@@ -65,3 +65,34 @@ def test_stream_copy_does_not_probe_the_output(tmp_path, monkeypatch):
     assert seen == [source]
     assert details == {"width": 320, "height": 180, "duration": 1, "has_audio": False}
     assert original_probe(output)["streams"][0]["codec_name"] == "h264"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg required")
+def test_already_streamable_mp4_is_moved_without_ffmpeg(tmp_path, monkeypatch):
+    from unmarked import transcode
+
+    source = tmp_path / "source"
+    run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "color=s=320x180:r=10:d=1",
+        "-c:v",
+        "libx264",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        source,
+    )
+    contents = source.read_bytes()
+    output = tmp_path / "media-0.mp4"
+    execute = transcode.execute
+
+    def probe_only(arguments):
+        assert arguments[0] == "ffprobe"
+        return execute(arguments)
+
+    monkeypatch.setattr(transcode, "execute", probe_only)
+    assert video_file(source, None, output, 500_000, True, consume_source=True)["width"] == 320
+    assert not source.exists() and output.read_bytes() == contents

@@ -76,7 +76,7 @@ def test_long_form_selection_reuses_the_inspection(monkeypatch, tmp_path):
         assert info["formats"][0]["format_id"] == "18"
         return {"kind": "video"}
 
-    monkeypatch.setattr(media_child, "YoutubeDL", Extractor)
+    monkeypatch.setattr(media_child, "youtube_dl", Extractor)
     monkeypatch.setattr(media_child, "download", download)
     request = {
         "url": "https://youtu.be/aqz-KE-bpKQ",
@@ -189,7 +189,7 @@ def test_public_gallery_can_deliver_renditions_without_second_extraction(monkeyp
 
     items = [Attachment("https://cdn.example/public.mp4", "video")]
     monkeypatch.setattr(media_child, "gallery_for", lambda *args: items)
-    monkeypatch.setattr(media_child, "YoutubeDL", reject)
+    monkeypatch.setattr(media_child, "youtube_dl", reject)
     monkeypatch.setattr(media_child, "fetch", lambda *args, **kwargs: None)
     monkeypatch.setattr(media_child, "convert", lambda *args: {"kind": args[2]})
     result = media_child.process(
@@ -207,6 +207,8 @@ def test_public_gallery_can_deliver_renditions_without_second_extraction(monkeyp
 
 @pytest.mark.parametrize("status", [401, 403, 429])
 def test_gallery_preserves_provider_access_and_rate_limit_failures(monkeypatch, status):
+    from gallery_dl import exception, extractor
+
     from unmarked import gallery
     from unmarked.errors import Code, Failure
     from unmarked.urls import normalize
@@ -216,9 +218,9 @@ def test_gallery_preserves_provider_access_and_rate_limit_failures(monkeypatch, 
 
         def __iter__(self):
             response = SimpleNamespace(status_code=status)
-            raise gallery.exception.HttpError("provider response", response)
+            raise exception.HttpError("provider response", response)
 
-    monkeypatch.setattr(gallery.extractor, "find", lambda _: Rejected())
+    monkeypatch.setattr(extractor, "find", lambda _: Rejected())
     with pytest.raises(Failure) as rejected:
         gallery.gallery_items(normalize("https://www.instagram.com/p/fixture/"), "http://proxy.test", 1)
     assert rejected.value.code == (Code.RATE if status == 429 else Code.RESTRICTED)
@@ -239,7 +241,7 @@ def test_tiktok_single_rendition_can_follow_a_native_format_failure(monkeypatch,
         attempts.append("gallery")
         return [Attachment("https://cdn.example/public.mp4", "video")]
 
-    monkeypatch.setattr(media_child, "YoutubeDL", native)
+    monkeypatch.setattr(media_child, "youtube_dl", native)
     monkeypatch.setattr(media_child, "gallery_for", gallery)
     monkeypatch.setattr(media_child, "fetch", lambda *args, **kwargs: None)
     monkeypatch.setattr(media_child, "convert", lambda *args: {"kind": args[2]})
@@ -260,3 +262,94 @@ def test_resource_ceiling_reduces_admission_when_constrained():
     initial = Resources(2, None, None, None, 10, 0)
     busy = Resources(2, None, None, None, 12, 1_990_000)
     assert headroom(initial, busy, 4, 3, bandwidth=1_000_000) == 2
+
+
+async def test_egress_shares_dns_and_staggers_failed_address(monkeypatch):
+    import socket
+
+    from unmarked import egress
+
+    resolutions = 0
+    entered = asyncio.Event()
+    released = asyncio.Event()
+
+    async def resolve(host, port):
+        nonlocal resolutions
+        resolutions += 1
+        entered.set()
+        await released.wait()
+        return [(socket.AF_INET6, "2606:4700::1111"), (socket.AF_INET, "1.1.1.1")]
+
+    cancelled = asyncio.Event()
+
+    async def open_connection(address, port, *, family):
+        if family == socket.AF_INET6:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        return address, SimpleNamespace(close=lambda: None)
+
+    monkeypatch.setattr(egress, "resolve_public", resolve)
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+    cache = egress.DNSCache()
+    first = asyncio.create_task(cache.get("fixture.example", 443))
+    await entered.wait()
+    second = asyncio.create_task(cache.get("fixture.example", 443))
+    first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+    released.set()
+    assert len(await second) == 2
+    async with asyncio.timeout(1):
+        address, _ = await egress.connect_public("fixture.example", 443, cache)
+    assert address == "1.1.1.1" and cancelled.is_set()
+    assert resolutions == 1 and cache.hits == 1
+
+
+async def test_egress_never_caches_mixed_public_and_private_dns_answers(monkeypatch):
+    import socket
+
+    from unmarked.egress import DNSCache
+
+    calls = 0
+
+    async def resolve(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 443))
+            for address in ("1.1.1.1", "127.0.0.1")
+        ]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+    cache = DNSCache()
+    for _ in range(2):
+        with pytest.raises(ValueError, match="destination refused"):
+            await cache.get("fixture.example", 443)
+    assert calls == 2 and not cache.entries
+
+
+def test_direct_muxed_rendition_and_single_transport_fallback(monkeypatch, tmp_path):
+    from unmarked import media_child
+    from unmarked.errors import Code, Failure
+    from unmarked.formats import choices
+
+    video = {"vcodec": "h264", "acodec": "mp4a", "height": 360, "width": 640, "fps": 30}
+    entry = {
+        "formats": [
+            {**video, "format_id": "segmented", "protocol": "m3u8_native", "tbr": 500},
+            {**video, "format_id": "direct", "protocol": "https", "tbr": 450},
+        ]
+    }
+    assert choices(entry)[0].video == "direct"
+    attempts = []
+
+    def fetch(ydl, info, formats, option, *args):
+        attempts.append(option.video)
+        if option.video == "direct":
+            raise Failure(Code.NETWORK)
+
+    monkeypatch.setattr(media_child, "get_stream", fetch)
+    monkeypatch.setattr(media_child, "convert", lambda *args: {"kind": "video"})
+    assert media_child.download(None, entry, "360", tmp_path, 0, 50_000_000, 100_000_000)["kind"] == "video"
+    assert attempts == ["direct", "segmented"]

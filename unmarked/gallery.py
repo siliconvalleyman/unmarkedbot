@@ -5,9 +5,6 @@ from html.parser import HTMLParser
 from urllib.parse import unquote, urljoin, urlsplit
 
 import requests
-from gallery_dl import config as gallery_config
-from gallery_dl import exception, extractor
-from gallery_dl.extractor.message import Message
 
 from unmarked.errors import Code, Failure, provider_rate
 from unmarked.urls import ADAPTERS, Link, host_matches, http_parts, normalize
@@ -109,6 +106,10 @@ def attachment(url: str, extension: str = "") -> Attachment | None:
 def gallery_items(link: Link, proxy: str, count: int) -> list[Attachment]:
     if link.platform not in POST_EXTRACTORS:
         return []
+    from gallery_dl import config as gallery_config
+    from gallery_dl import exception, extractor
+    from gallery_dl.extractor.message import Message
+
     gallery_config.clear()
     for key, value in {
         "proxy": {"http": proxy, "https": proxy},

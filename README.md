@@ -131,6 +131,8 @@ PostgreSQL, Redis, FFmpeg, and FFprobe ran locally for the automated integration
 
 ## Performance audits
 
+The [production investigation](benchmarks/production-profile.md) records stage timings, live YouTube measurements, five controlled platform benchmarks, stall reproduction and deployment settings.
+
 See the [latency and stall audit](benchmarks/performance-report.md) for measurements against `4f8e720`, the current workload limits, and commands to reproduce the benchmarks. Those measurements describe earlier revisions. The current revision uses one shared queue and upload limits derived from Telegram.
 
 ### Earlier optimization pass

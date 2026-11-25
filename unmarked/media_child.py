@@ -3,14 +3,11 @@ import json
 import os
 import sys
 import time
-from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
-from yt_dlp import YoutubeDL
-from yt_dlp.utils import DownloadError, ExtractorError
 
 from unmarked.config import MB, Config
 from unmarked.errors import Code, Failure, extract_failure, provider_rate
@@ -23,24 +20,20 @@ from unmarked.gallery import (
     resolve_link,
     threads_items,
 )
-from unmarked.repository import digest
+from unmarked.timing import TIMINGS as TIMINGS
+from unmarked.timing import phase
 from unmarked.transcode import audio_file, image_file, thumbnail, video_file
-from unmarked.urls import ADAPTERS, Link, Mode, http_parts, normalize
+from unmarked.urls import ADAPTERS, Link, Mode, digest, http_parts, normalize
 
-TIMINGS: ContextVar[dict[str, float] | None] = ContextVar("timings", default=None)
 BANDWIDTH: ContextVar[int] = ContextVar("bandwidth", default=0)
 FALLBACK_ERRORS = (Code.FORMAT, Code.UNAVAILABLE, Code.SIZE, Code.PROCESS)
 DIRECT_GALLERIES = {"instagram", "tiktok", "facebook", "pinterest"}
 
 
-@contextmanager
-def phase(name):
-    start = time.perf_counter()
-    try:
-        yield
-    finally:
-        if (timings := TIMINGS.get()) is not None:
-            timings[name] = timings.get(name, 0) + time.perf_counter() - start
+def youtube_dl(params):
+    from yt_dlp import YoutubeDL
+
+    return YoutubeDL(params)
 
 
 class Quiet:
@@ -82,7 +75,8 @@ def fetch(session, url: str, target: Path, ceiling: int, *, progress: Path | Non
                 count += len(chunk)
                 if count > ceiling:
                     raise Failure(Code.SIZE)
-                output.write(chunk)
+                with phase("disk_write_io"):
+                    output.write(chunk)
                 current = time.monotonic()
                 if progress and total and current - updated >= 1:
                     write_progress(progress, min(99, count * 100 // total))
@@ -125,7 +119,7 @@ def process(request: dict, work: Path, config: Config) -> dict:
     mode, limit = request["output"], request["limit"]
     budget = request["budget"]
     with anonymous_http(config.proxy_url) as session:
-        with phase("metadata"):
+        with phase("resolve_link"):
             link = resolve_link(source, session, config.extra_hosts)
         if mode == "inspect" and link.mode != Mode.FORMATS:
             raise Failure(Code.FORMAT)
@@ -217,8 +211,13 @@ def process(request: dict, work: Path, config: Config) -> dict:
             "default_search": "error",
             "allowed_extractors": ["default", "generic"],
         }
+        with phase("extractor_boot"):
+            from yt_dlp.utils import DownloadError, ExtractorError
+
         try:
-            with YoutubeDL(params) as downloader:
+            with phase("extractor_boot"):
+                available = youtube_dl(params)
+            with available as downloader:
                 saved = request.get("snapshot")
                 if saved and saved.get("limit") == limit and mode in saved.get("modes", ()):
                     try:
@@ -363,9 +362,21 @@ def snapshot(info: dict, media_id: str, limit: int) -> dict | None:
 
 
 def download(ydl, entry: dict, mode: str, work: Path, index: int, limit: int, budget: int) -> dict:
-    options = choices(entry)
+    from yt_dlp.utils import DownloadError, ExtractorError
+
+    explicit_video = mode not in ("auto",) and not is_audio_output(mode)
+    options = choices(entry, include_alternatives=explicit_video)
     if mode != "auto":
         options = [option for option in options if option.key == mode]
+        if explicit_video and len(options) > 1:
+            by_id = {str(fmt["format_id"]): fmt for fmt in entry.get("formats") or [entry] if compatible(fmt)}
+            primary = options[0]
+            protocol = by_id[primary.video or ""].get("protocol")
+            alternate = next(
+                (item for item in options[1:] if by_id[item.video or ""].get("protocol") != protocol),
+                options[1],
+            )
+            options = [primary, alternate]
     else:
         video = [option for option in options if not is_audio_output(option.key)]
         options = video or [option for option in options if option.key == "m4a"]
@@ -395,10 +406,20 @@ def download(ydl, entry: dict, mode: str, work: Path, index: int, limit: int, bu
                 limit,
                 mode != "auto" or index_option == len(options) - 1,
             )
-        except Failure as exc:
-            if exc.code not in (Code.SIZE, Code.PROCESS) or mode != "auto":
-                raise
-            last_error = exc
+        except (Failure, DownloadError, ExtractorError) as exc:
+            failure = exc if isinstance(exc, Failure) else extract_failure(str(exc))
+            auto_fallback = mode == "auto" and failure.code in (Code.SIZE, Code.PROCESS)
+            transport_fallback = explicit_video and failure.code in (
+                Code.NETWORK,
+                Code.TIMEOUT,
+                Code.UNAVAILABLE,
+                Code.FORMAT,
+            )
+            if not (auto_fallback or transport_fallback):
+                if failure is exc:
+                    raise
+                raise failure from exc
+            last_error = failure
         finally:
             main.unlink(missing_ok=True)
             extra.unlink(missing_ok=True)
@@ -452,8 +473,9 @@ def convert(raw: Path, audio: Path | None, kind: str, work: Path, index: int, li
         if max(details["width"], details["height"]) > 20 * min(details["width"], details["height"]):
             kind = "document"
     elif kind == "video":
-        details = video_file(raw, audio, output, limit, optimize)
-        details["thumbnail"] = thumbnail(output, work, index)
+        details = video_file(raw, audio, output, limit, optimize, consume_source=True)
+        if raw.exists():
+            details["thumbnail"] = thumbnail(output, work, index)
     else:
         audio_file(raw, output, kind, limit)
         kind = "document" if kind == "original" else "audio"
@@ -470,6 +492,8 @@ def main():
     try:
         request = json.loads(sys.stdin.read(32768))
         BANDWIDTH.set(request.get("rate", 0))
+        if isinstance(request.get("spawn_started"), (int, float)):
+            timings["child_boot"] = max(0.0, time.perf_counter() - request["spawn_started"])
         if os.name != "nt":
             import resource
 

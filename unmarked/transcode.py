@@ -5,24 +5,23 @@ import subprocess
 import warnings
 from pathlib import Path
 
-from PIL import Image, ImageOps
-
 from unmarked.errors import Code, Failure
+from unmarked.timing import phase
 
 LOCAL_PROTOCOLS = "file"
 LOCAL_FORMATS = "mov,matroska,webm,mp3,aac,ogg,wav,flac,mpegts,avi,mpeg,asf,flv"
 THREADS = str(max(1, min(4, int(os.getenv("UNMARKED_FFMPEG_THREADS", "2")))))
 TOOL_TIMEOUT = int(os.getenv("UNMARKED_MEDIA_TOOL_TIMEOUT", "150"))
 FFMPEG = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-filter_threads", THREADS]
-Image.MAX_IMAGE_PIXELS = 40_000_000
 
 
 def execute(args: list[str]) -> bytes:
     try:
         timeout = min(20, TOOL_TIMEOUT) if args[0] == "ffprobe" else TOOL_TIMEOUT
-        return subprocess.run(
-            args, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout
-        ).stdout
+        with phase(f"{args[0]}_subprocess"):
+            return subprocess.run(
+                args, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout
+            ).stdout
     except subprocess.TimeoutExpired as exc:
         raise Failure(Code.TIMEOUT) from exc
     except (OSError, subprocess.CalledProcessError) as exc:
@@ -50,6 +49,9 @@ def probe(path: Path) -> dict:
 
 
 def image_file(source: Path, output: Path, maximum: int = 2560, budget: int = 9_000_000) -> dict:
+    from PIL import Image, ImageOps
+
+    Image.MAX_IMAGE_PIXELS = 40_000_000
     try:
         with warnings.catch_warnings(), Image.open(source) as original:
             warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -108,7 +110,60 @@ def audio_file(source: Path, output: Path, kind: str, limit: int) -> None:
     execute([*common, "-c:a", encoder, "-b:a", f"{bitrate}k", str(output)])
 
 
-def video_file(source: Path, audio: Path | None, output: Path, limit: int, optimize: bool) -> dict:
+def faststart_mp4(source: Path, length: int) -> bool:
+    position = 0
+    movie = data = False
+    with source.open("rb") as file:
+        for _ in range(64):
+            if position == length:
+                return movie and data
+            file.seek(position)
+            header = file.read(8)
+            kind = header[4:]
+            if len(header) != 8 or (position == 0 and kind != b"ftyp"):
+                return False
+            size = int.from_bytes(header[:4], "big")
+            minimum = 8
+            if size == 1:
+                size = int.from_bytes(file.read(8), "big")
+                minimum = 16
+            elif size == 0:
+                size = length - position
+            if not minimum <= size <= length - position:
+                return False
+            if kind == b"moov":
+                if data or movie:
+                    return False
+                movie = True
+            elif kind == b"mdat":
+                if not movie:
+                    return False
+                data = True
+            elif kind not in (b"ftyp", b"free", b"skip", b"wide"):
+                return False
+            position += size
+    return False
+
+
+def video_details(video: dict, duration: float, track: dict | None) -> dict:
+    rotation = next(
+        (entry.get("rotation", 0) for entry in video.get("side_data_list", []) if "rotation" in entry), 0
+    )
+    width, height = video.get("width", 0), video.get("height", 0)
+    if rotation % 180:
+        width, height = height, width
+    return {"width": width, "height": height, "duration": int(duration), "has_audio": track is not None}
+
+
+def video_file(
+    source: Path,
+    audio: Path | None,
+    output: Path,
+    limit: int,
+    optimize: bool,
+    *,
+    consume_source: bool = False,
+) -> dict:
     details = probe(source)
     streams = details.get("streams", [])
     video = next((item for item in streams if item["codec_type"] == "video"), None)
@@ -129,6 +184,22 @@ def video_file(source: Path, audio: Path | None, output: Path, limit: int, optim
     mapping = ["-map", "0:v:0", "-map", "1:a:0?" if audio else "0:a:0?"]
     duration = float(details.get("format", {}).get("duration") or 0)
     can_copy = video["codec_name"] == "h264" and video.get("pix_fmt") in ("yuv420p", "yuvj420p")
+    tags = details.get("format", {}).get("tags", {})
+    if (
+        consume_source
+        and not audio
+        and can_copy
+        and len(streams) == (2 if track else 1)
+        and (not track or track["codec_name"] == "aac")
+        and tags.keys() <= {"major_brand", "minor_version", "compatible_brands", "encoder"}
+        and (video.get("width") or 0) > 0
+        and (video.get("height") or 0) > 0
+        and (length := source.stat().st_size) <= limit
+        and faststart_mp4(source, length)
+    ):
+        with phase("disk_move"):
+            source.replace(output)
+        return video_details(video, duration, track)
     video_codec = ["-c:v", "copy"] if can_copy else h264()
     audio_codec = (
         ["-c:a", "copy"] if track and track["codec_name"] == "aac" else ["-c:a", "aac", "-b:a", "128k"]
@@ -175,13 +246,7 @@ def video_file(source: Path, audio: Path | None, output: Path, limit: int, optim
         raise Failure(Code.SIZE)
     if encoded:
         video = next(item for item in probe(output)["streams"] if item["codec_type"] == "video")
-    rotation = next(
-        (entry.get("rotation", 0) for entry in video.get("side_data_list", []) if "rotation" in entry), 0
-    )
-    width, height = video.get("width", 0), video.get("height", 0)
-    if rotation % 180:
-        width, height = height, width
-    return {"width": width, "height": height, "duration": int(duration), "has_audio": track is not None}
+    return video_details(video, duration, track)
 
 
 def h264(quality: bool = True) -> list[str]:

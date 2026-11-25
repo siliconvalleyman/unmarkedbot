@@ -1,11 +1,14 @@
 import asyncio
 import contextlib
+import json
 import re
 import socket
+from collections import OrderedDict, deque
+from time import monotonic, perf_counter
 from urllib.parse import urlunsplit
 
 from unmarked.config import Config
-from unmarked.errors import Failure
+from unmarked.errors import Failure, configure_logging, log
 from unmarked.urls import http_parts, public_address
 
 HEADER = re.compile(rb"^[!#$%&'*+.^_`|~0-9a-zA-Z-]+$")
@@ -32,13 +35,93 @@ async def resolve_public(host: str, port: int) -> list[tuple[int, str]]:
     return addresses
 
 
-async def connect_public(host: str, port: int):
-    for family, address in await resolve_public(host, port):
+class DNSCache:
+    def __init__(self, ttl: float = 15, capacity: int = 512):
+        self.ttl = ttl
+        self.capacity = capacity
+        self.entries: OrderedDict[tuple[str, int], tuple[float, list[tuple[int, str]]]] = OrderedDict()
+        self.pending: dict[tuple[str, int], asyncio.Task] = {}
+        self.dns = deque[float](maxlen=512)
+        self.tcp = deque[float](maxlen=512)
+        self.hits = 0
+
+    async def get(self, host: str, port: int) -> list[tuple[int, str]]:
+        key = host, port
+        if entry := self.entries.pop(key, None):
+            if entry[0] > monotonic():
+                self.entries[key] = entry
+                self.hits += 1
+                return entry[1]
+        if key not in self.pending:
+            self.pending[key] = asyncio.create_task(self.refresh(key))
+            self.pending[key].add_done_callback(observe_result)
+        return await asyncio.shield(self.pending[key])
+
+    async def refresh(self, key):
+        started = perf_counter()
         try:
-            async with asyncio.timeout(4):
-                return await asyncio.open_connection(address, port, family=family)
-        except (OSError, TimeoutError):
-            continue
+            async with asyncio.timeout(3):
+                records = await resolve_public(*key)
+            self.entries[key] = monotonic() + self.ttl, records
+            if len(self.entries) > self.capacity:
+                self.entries.popitem(last=False)
+            return records
+        finally:
+            self.dns.append(perf_counter() - started)
+            self.pending.pop(key, None)
+
+
+def observe_result(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+DNS = DNSCache()
+
+
+async def connect_public(host: str, port: int, cache: DNSCache = DNS):
+    addresses = list(await cache.get(host, port))
+    if addresses:
+        family = addresses[0][0]
+        for index, (other, _) in enumerate(addresses[1:], 1):
+            if other != family:
+                addresses.insert(1, addresses.pop(index))
+                break
+    pending: set[asyncio.Task] = set()
+    started = perf_counter()
+    try:
+        async with asyncio.timeout(4):
+            while pending or addresses:
+                if addresses and not pending:
+                    family, address = addresses.pop(0)
+                    pending.add(asyncio.create_task(asyncio.open_connection(address, port, family=family)))
+                can_add = bool(addresses and len(pending) < 2)
+                done, _ = await asyncio.wait(
+                    pending, timeout=0.25 if can_add else None, return_when=asyncio.FIRST_COMPLETED
+                )
+                winner = None
+                for task in done:
+                    pending.remove(task)
+                    try:
+                        connection = task.result()
+                    except OSError:
+                        continue
+                    if winner is None:
+                        winner = connection
+                    else:
+                        connection[1].close()
+                if winner is not None:
+                    return winner
+                if can_add:
+                    family, address = addresses.pop(0)
+                    pending.add(asyncio.create_task(asyncio.open_connection(address, port, family=family)))
+    finally:
+        cache.tcp.append(perf_counter() - started)
+        for task in pending:
+            task.cancel()
+        for result in await asyncio.gather(*pending, return_exceptions=True):
+            if isinstance(result, tuple):
+                result[1].close()
     raise OSError("destination unavailable")
 
 
@@ -141,10 +224,36 @@ async def serve(config: Config) -> None:
         async with capacity:
             await handle(reader, writer)
 
+    async def report():
+        while True:
+            await asyncio.sleep(30)
+            summary: dict[str, int | dict] = {"dns_hits": DNS.hits}
+            DNS.hits = 0
+            for label, samples in (("dns", DNS.dns), ("tcp", DNS.tcp)):
+                ordered = sorted(samples)
+                samples.clear()
+                if ordered:
+                    summary[label] = {
+                        "samples": len(ordered),
+                        **{
+                            f"p{p}_ms": round(ordered[(len(ordered) - 1) * p // 100] * 1000, 2)
+                            for p in (50, 95, 99)
+                        },
+                    }
+            if len(summary) > 1:
+                log.info("egress_timing %s", json.dumps(summary))
+
     server = await asyncio.start_server(accept, config.proxy_host, config.proxy_port, limit=32768)
-    async with server:
-        await server.serve_forever()
+    task = asyncio.create_task(report())
+    try:
+        async with server:
+            await server.serve_forever()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 if __name__ == "__main__":
-    asyncio.run(serve(Config()))
+    settings = Config()
+    configure_logging(settings.log_level)
+    asyncio.run(serve(settings))

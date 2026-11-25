@@ -6,6 +6,7 @@ from typing import Any
 AUDIO_OUTPUTS = ("mp3", "m4a", "original")
 NATIVE_AUDIO = re.compile(r"a-[a-z0-9]{1,10}")
 SAFE_PROTOCOLS = {"http", "https", "http_dash_segments", "m3u8_native", "mhtml"}
+DIRECT_PROTOCOLS = {"http", "https"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +57,7 @@ def audio_codec(fmt: dict) -> str:
     return {"mp4a": "aac", "ec-3": "eac3", "ac-3": "ac3"}.get(name, name)
 
 
-def choices(info: dict) -> list[Choice]:
+def choices(info: dict, *, include_alternatives: bool = False) -> list[Choice]:
     duration = positive(info.get("duration"))
     formats = [fmt for fmt in info.get("formats") or [info] if compatible(fmt)]
     videos = [fmt for fmt in formats if fmt.get("vcodec") not in (None, "none")]
@@ -86,12 +87,14 @@ def choices(info: dict) -> list[Choice]:
         h264 = str(video.get("vcodec")).startswith(("avc", "h264"))
         frame_rate = positive(video.get("fps")) or 0
         bitrate = positive(video.get("tbr")) or 0
-        results.append(((resolution, h264, frame_rate, bitrate), choice))
+        direct = (video.get("protocol") or "https") in DIRECT_PROTOCOLS
+        muxed = partner is None and video in audio
+        results.append(((resolution, h264, frame_rate, direct, muxed, bitrate), choice))
     results.sort(key=lambda result: result[0], reverse=True)
     resolutions: dict[str, Choice] = {}
     for _, choice in results:
         resolutions.setdefault(choice.key, choice)
-    output = list(resolutions.values())
+    output = [choice for _, choice in results] if include_alternatives else list(resolutions.values())
     if audio:
         best = audio_only[0] if audio_only else max(audio, key=audio_rank)
         for key, bitrate in (("mp3", 192), ("m4a", 160)):

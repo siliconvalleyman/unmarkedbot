@@ -381,7 +381,9 @@ async def links(
     embedded = [
         entity.url or entity.extract_from(value) for entity in entities if entity.type in ("url", "text_link")
     ]
+    parsed_at = perf_counter()
     urls = find_links(value, embedded, config.max_links)
+    metrics.observe("url_parse", perf_counter() - parsed_at)
     if not urls:
         await download_error(lang, Code.URL).send(message)
         return

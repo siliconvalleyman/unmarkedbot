@@ -100,6 +100,19 @@ async def run_child(request: dict, path: Path, config: Config) -> dict:
         "UNMARKED_FFMPEG_THREADS": str(request.get("threads", 2)),
         "UNMARKED_MEDIA_TOOL_TIMEOUT": str(config.media_tool_timeout),
     }
+    request = {**request, "spawn_started": time.perf_counter()}
+    disk_seconds = 0.0
+
+    async def exceeds_budget() -> bool:
+        nonlocal disk_seconds
+        start = time.perf_counter()
+        try:
+            return await asyncio.to_thread(
+                disk_exceeded, path, request["budget"], config.disk_reserve_mb * MB
+            )
+        finally:
+            disk_seconds += time.perf_counter() - start
+
     p = await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
@@ -124,15 +137,15 @@ async def run_child(request: dict, path: Path, config: Config) -> dict:
                 if done:
                     output, _ = communicate.result()
                     break
-                if await asyncio.to_thread(
-                    disk_exceeded, path, request["budget"], config.disk_reserve_mb * MB
-                ):
+                if await exceeds_budget():
                     return {"error": Code.DISK.value}
         if p.returncode:
             return {"error": Code.PROCESS.value}
-        if await asyncio.to_thread(disk_exceeded, path, request["budget"], config.disk_reserve_mb * MB):
+        if await exceeds_budget():
             return {"error": Code.DISK.value}
-        return json.loads(output)
+        result = json.loads(output)
+        result.setdefault("timings", {})["disk_checks"] = disk_seconds
+        return result
     except TimeoutError:
         return {"error": Code.TIMEOUT.value}
     finally:
@@ -153,6 +166,7 @@ def make_app(config: Config) -> web.Application:
     cleanup_requested: set[Path] = set()
     snapshots: OrderedDict[str, tuple[float, dict]] = OrderedDict()
     sample: Resources | None = None
+    sampling = asyncio.Lock()
     slot_limit = config.processor_concurrency
 
     async def process(req):
@@ -173,15 +187,18 @@ def make_app(config: Config) -> web.Application:
         except (Failure, AttributeError) as exc:
             raise web.HTTPBadRequest() from exc
         if sample is None or time.monotonic() - sample.sampled_at > 2:
-            current = await asyncio.to_thread(resources)
-            slot_limit = headroom(
-                sample,
-                current,
-                config.processor_concurrency,
-                len(active),
-                config.processor_bandwidth_mbps * 125_000,
-            )
-            sample = current
+            async with sampling:
+                if sample is None or time.monotonic() - sample.sampled_at > 2:
+                    current = await asyncio.to_thread(resources)
+                    slot_limit = headroom(
+                        sample,
+                        current,
+                        config.processor_concurrency,
+                        len(active),
+                        config.processor_bandwidth_mbps * 125_000,
+                    )
+                    sample = current
+        assert sample is not None
         if capacity.locked() or len(active) >= slot_limit:
             return web.json_response({"error": Code.BUSY.value})
         async with capacity:

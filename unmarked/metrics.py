@@ -49,9 +49,12 @@ class Metrics:
                 await pipe.execute()
 
     async def run(self) -> None:
+        loop = asyncio.get_running_loop()
         try:
             while True:
+                wake = loop.time() + 2
                 await asyncio.sleep(2)
+                self.observe("loop_lag", loop.time() - wake)
                 await self.flush()
         finally:
             await self.flush()

@@ -3,6 +3,7 @@ import re
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
+from hashlib import sha256
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from unmarked.errors import Code, Failure
@@ -84,6 +85,10 @@ class Link:
     url: str
     platform: str
     mode: Mode
+
+
+def digest(*parts: str) -> str:
+    return sha256("\x00".join(parts).encode()).hexdigest()
 
 
 def host_matches(host: str, domains: tuple[str, ...]) -> bool:
