@@ -662,13 +662,13 @@ class Worker:
                 else:
                     await self.queue.redis.ping()
                 await asyncio.to_thread((Path(tempfile.gettempdir()) / "worker-ready").touch)
-                if self.config.admins:
+                if (admin := self.config.admin_user_id) is not None:
                     async with self.queue.redis.pipeline(transaction=False) as pipe:
                         pipe.zadd(WORKERS, {self.identity: time()})
                         pipe.zremrangebyscore(WORKERS, "-inf", time() - 90)
                         pipe.expire(WORKERS, 120)
                         await pipe.execute()
-                    if await self.queue.redis.get(CLEANUP):
+                    if await self.queue.redis.get(CLEANUP) == str(admin):
                         with contextlib.suppress(*TRANSIENT):
                             async with self.http.post(
                                 f"{self.config.processor_url}/cleanup", timeout=ClientTimeout(total=8)

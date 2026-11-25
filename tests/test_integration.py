@@ -29,7 +29,7 @@ async def services():
     config = Config(
         database_url=database,
         redis_url=redis_url,
-        owner_telegram_id=909,
+        admin_user_id=909,
     )
     repo = Repository(config)
     queue = Queue(redis_url)
@@ -338,7 +338,12 @@ async def telegram_ui(services, monkeypatch):
         message_id = method.message_id if editing else next(outgoing)
         key = method.chat_id, message_id
         previous = messages.get(key, {})
-        record = {"message_id": message_id, "date": int(now().timestamp()), "chat": chat(method.chat_id)}
+        record = {
+            "message_id": message_id,
+            "date": int(now().timestamp()),
+            "chat": chat(method.chat_id),
+            "from": {"id": bot.id, "is_bot": True, "first_name": "Unmarked Robot"},
+        }
         if getattr(method, "reply_markup", None):
             record["reply_markup"] = method.reply_markup.model_dump(exclude_none=True)
         if isinstance(method, (SendMessage, EditMessageText)):
@@ -512,20 +517,23 @@ async def test_russian_navigation_and_admin_panels_edit_in_place(services, teleg
     assert sum(isinstance(call, SendMessage) for call in ui.calls) == 1
 
     admin = await ui.feed(909, "/admin")
-    for name in ("stats", "errors", "platforms", "server", "find", "broadcast"):
+    for name in ("stats", "errors", "platforms", "server", "users", "service"):
         assert await ui.feed(909, data=f"a:{name}", message_id=admin) == admin
         assert "a:home" in ui.buttons(909, admin)
+        await ui.feed(909, data="a:home", message_id=admin)
+    await ui.feed(909, data="a:service", message_id=admin)
     await ui.feed(909, data="a:maintenance", message_id=admin)
     confirmation = next(key for key in ui.buttons(909, admin) if key.startswith("a:confirm:"))
     await ui.feed(909, data="a:abort", message_id=admin)
     await ui.feed(909, data=confirmation, message_id=admin)
     assert not await repo.get_setting("maintenance")
+    await ui.feed(909, data="a:service", message_id=admin)
     await ui.feed(909, data="a:maintenance", message_id=admin)
     confirmation = next(key for key in ui.buttons(909, admin) if key.startswith("a:confirm:"))
     await ui.feed(909, data=confirmation, message_id=admin)
     assert await repo.get_setting("maintenance")
-    await ui.feed(909, data="a:exit", message_id=admin)
-    assert ui.messages[909, admin]["text"].startswith("<b>Unmarked Robot</b>")
+    await ui.feed(909, data="a:home", message_id=admin)
+    assert ui.messages[909, admin]["text"].startswith("<b>Управление Unmarked Robot</b>")
 
 
 async def test_information_commands_and_cancel_without_an_active_job(telegram_ui):
@@ -888,7 +896,7 @@ async def test_admission_and_cache_require_a_recent_check_for_the_same_source(se
 
 
 async def test_admin_control_center_navigation_confirmation_and_csv(services, telegram_ui):
-    from aiogram.methods import AnswerCallbackQuery, SendDocument
+    from aiogram.methods import SendDocument
     from sqlalchemy import select
 
     from unmarked.models import Audit
@@ -898,8 +906,9 @@ async def test_admin_control_center_navigation_confirmation_and_csv(services, te
     mid = await ui.feed(909, "/admin")
     regular = await ui.feed(810, "/start")
     before = ui.messages[810, regular].copy()
+    calls = len(ui.calls)
     await ui.feed(810, data="a:control:pause_queue", message_id=regular)
-    assert isinstance(ui.calls[-1], AnswerCallbackQuery)
+    assert len(ui.calls) == calls
     assert ui.messages[810, regular] == before
     assert not await repo.get_setting("queue_pause")
     assert len(ui.buttons(909, mid)) == 11
@@ -918,6 +927,8 @@ async def test_admin_control_center_navigation_confirmation_and_csv(services, te
     ):
         await ui.feed(909, data=f"a:{section}", message_id=mid)
         assert "a:home" in ui.buttons(909, mid)
+        await ui.feed(909, data="a:home", message_id=mid)
+    await ui.feed(909, data="a:downloads", message_id=mid)
     for period in ("today", "yesterday", "week", "month", "all"):
         await ui.feed(909, data=f"a:period:{period}", message_id=mid)
         assert f"a:csv:{period}" in ui.buttons(909, mid)
@@ -925,13 +936,17 @@ async def test_admin_control_center_navigation_confirmation_and_csv(services, te
     assert isinstance(ui.calls[-1], SendDocument)
     assert ui.calls[-1].document.filename == "unmarked-all.csv"
     other = await ui.feed(909, "/start")
+    await ui.feed(909, data="a:home", message_id=mid)
+    await ui.feed(909, data="a:queue", message_id=mid)
     await ui.feed(909, data="a:control:pause_queue", message_id=mid)
     nonce = next(key for key in ui.buttons(909, mid) if key.startswith("a:confirm:"))
+    # Even an old valid markup snapshot cannot move a confirmation to another message.
+    ui.messages[909, other]["reply_markup"] = ui.messages[909, mid]["reply_markup"]
     await ui.feed(909, data=nonce, message_id=other)
     assert not await repo.get_setting("queue_pause")
-    await ui.feed(909, data="a:control:pause_queue", message_id=mid)
-    nonce = next(key for key in ui.buttons(909, mid) if key.startswith("a:confirm:"))
+    confirmed = ui.messages[909, mid].copy()
     await ui.feed(909, data=nonce, message_id=mid)
+    ui.messages[909, mid] = confirmed
     await ui.feed(909, data=nonce, message_id=mid)
     assert await repo.get_setting("queue_pause")
     async with repo.sessions() as db:
@@ -1044,3 +1059,42 @@ async def test_admin_retry_is_single_delivery_and_maintenance_drains(services):
         await control(repo, queue, 909, "retry_job", prior.id)
     async with repo.sessions() as db:
         assert list(await db.scalars(select(Audit.target).where(Audit.action == "retry_job"))) == [prior.id]
+
+
+async def test_command_scopes_rotate_and_retired_broadcasts_are_not_claimed(services):
+    import asyncio
+    from types import SimpleNamespace
+
+    from aiogram.enums import BotCommandScopeType
+
+    from unmarked.admin import apply_change
+    from unmarked.bot import register
+    from unmarked.broadcast import Broadcaster, create_draft
+
+    repo, queue = services
+    bot = SimpleNamespace(id=123456, set_my_commands=AsyncMock(), delete_my_commands=AsyncMock())
+    draft = await create_draft(repo, 909, "Pending message")
+    await apply_change(repo, 909, "broadcast", draft)
+    with pytest.raises(Failure, match="banned"):
+        await create_draft(repo, 910, "Unauthorized")
+    await register(bot, repo.config, repo)
+    for call in bot.set_my_commands.await_args_list:
+        scope = call.kwargs.get("scope")
+        assert ("admin" in {item.command for item in call.args[0]}) == (scope is not None)
+        if scope is not None:
+            assert scope.type == BotCommandScopeType.CHAT and scope.chat_id == 909
+    bot.set_my_commands.reset_mock()
+    rotated = Config(_env_file=None, admin_user_id=910)
+    await register(bot, rotated, repo)
+    assert {call.kwargs["scope"].chat_id for call in bot.delete_my_commands.await_args_list} == {909}
+    assert {
+        call.kwargs["scope"].chat_id for call in bot.set_my_commands.await_args_list if "scope" in call.kwargs
+    } == {910}
+    assert await Broadcaster(rotated, repo, queue, bot, asyncio.Event()).claim("worker") is None
+
+    bot.delete_my_commands.reset_mock()
+    bot.set_my_commands.reset_mock()
+    disabled = Config(_env_file=None, admin_user_id=None)
+    await register(bot, disabled, repo)
+    assert {call.kwargs["scope"].chat_id for call in bot.delete_my_commands.await_args_list} == {910}
+    assert all("scope" not in call.kwargs for call in bot.set_my_commands.await_args_list)

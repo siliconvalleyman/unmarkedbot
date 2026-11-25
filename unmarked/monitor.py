@@ -190,7 +190,7 @@ class Monitor:
             detail = "Проверка снова проходит."
         else:
             return
-        owner = next(iter(self.config.admins), None)
+        owner = self.config.admin_user_id
         if owner is None:
             return
         try:

@@ -26,10 +26,12 @@ from aiogram.types import (
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 from redis.exceptions import RedisError
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from unmarked.admin import router as admin_router
+from unmarked.admin import upsert_setting
+from unmarked.admin_auth import AdminAuthorization, owner_in_private_chat
 from unmarked.config import Config
 from unmarked.errors import Code, Failure, configure_logging, log
 from unmarked.i18n import ADMIN, COMMANDS, LANGUAGES, tr
@@ -44,6 +46,7 @@ from unmarked.interface import (
     section,
 )
 from unmarked.metrics import Metrics
+from unmarked.models import Audit
 from unmarked.monitor import Monitor
 from unmarked.queue import Queue
 from unmarked.repository import Repository
@@ -84,14 +87,8 @@ class Accounts(BaseMiddleware):
         lang = "ru"
         data["lang"] = lang
         data["arrived_at"] = perf_counter()
-        admin_update = (
-            message
-            and (message.text or "").partition(" ")[0].partition("@")[0].lower() == "/admin"
-            or callback
-            and (callback.data or "").startswith("a:")
-        )
         try:
-            if admin_update:
+            if data.get("admin_update"):
                 return await handler(event, data)
             data["lang"] = lang = await data["repo"].touch(user.id, user.username, lang)
             return await handler(event, data)
@@ -111,7 +108,7 @@ class Accounts(BaseMiddleware):
 
 @router.message(CommandStart())
 async def start(message: Message, lang: str, state: FSMContext, config: Config):
-    if message.chat.id in config.admins:
+    if owner_in_private_chat(config, message.from_user, message):
         await state.clear()
     await home(lang).send(message)
 
@@ -418,17 +415,49 @@ async def expired_callback(query: CallbackQuery, lang: str):
     await query.answer(tr(lang, Code.EXPIRED), show_alert=True)
 
 
-async def register(bot: Bot, config: Config) -> None:
+async def register(bot: Bot, config: Config, repo: Repository) -> None:
+    owner = config.admin_user_id
+    key = f"admin_menu:{bot.id}"
+    retired: set[int] = set()
+    scopes_loaded = False
+    try:
+        previous = await repo.get_setting(key)
+        if isinstance(previous, list):
+            retired.update(admin for admin in previous if type(admin) is int and admin > 0)
+        elif previous is False:
+            # Upgrade chat-specific scopes previously used by owners in this database.
+            async with repo.sessions() as db:
+                retired.update(await db.scalars(select(Audit.admin_id).distinct()))
+        scopes_loaded = True
+    except (SQLAlchemyError, OSError, TimeoutError):
+        log.warning("admin_menu_history_unavailable")
+    if owner is not None:
+        retired.discard(owner)
+
+    pending = set()
     for code in ("", *LANGUAGES):
+        for admin in sorted(retired):
+            try:
+                await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=admin), language_code=code)
+            except TelegramAPIError:
+                pending.add(admin)
         commands = [BotCommand(command=row[0], description=row[1]) for row in COMMANDS]
         await bot.set_my_commands(commands, language_code=code)
-        for admin in config.admins:
+        if owner is not None:
             with contextlib.suppress(TelegramAPIError):
                 await bot.set_my_commands(
                     [*commands, BotCommand(command=ADMIN[0], description=ADMIN[1])],
-                    scope=BotCommandScopeChat(chat_id=admin),
+                    scope=BotCommandScopeChat(chat_id=owner),
                     language_code=code,
                 )
+    if owner is not None:
+        pending.add(owner)
+    if scopes_loaded:
+        try:
+            async with repo.sessions.begin() as db:
+                await upsert_setting(db, key, sorted(pending))
+        except (SQLAlchemyError, OSError, TimeoutError):
+            log.warning("admin_menu_history_write_unavailable")
 
 
 def dispatcher(config: Config, repo: Repository, queue: Queue, bot: Bot) -> Dispatcher:
@@ -436,12 +465,16 @@ def dispatcher(config: Config, repo: Repository, queue: Queue, bot: Bot) -> Disp
     dp = Dispatcher(
         storage=storage,
         events_isolation=storage.create_isolation(),
+        disable_fsm=True,
         config=config,
         repo=repo,
         queue=queue,
         metrics=Metrics(queue.redis),
     )
     dp["monitor"] = Monitor(config, repo, queue, bot)
+    # Reject explicit admin traffic before Redis FSM isolation or account lookup.
+    dp.update.outer_middleware(AdminAuthorization())
+    dp.update.outer_middleware(dp.fsm)
     dp.update.middleware(Accounts())
     dp.include_routers(admin_router, router)
     return dp
@@ -570,7 +603,7 @@ async def main():
     configure_logging(config.log_level)
     repo, queue, bot = Repository(config), Queue(config.redis_url), bot_for(config)
     dp = dispatcher(config, repo, queue, bot)
-    await register(bot, config)
+    await register(bot, config, repo)
 
     async def health(request):
         try:
@@ -608,7 +641,7 @@ async def main():
             signal.signal(signum, lambda *_: loop.call_soon_threadsafe(stop.set))
     polling = None
     metrics_task = asyncio.create_task(dp["metrics"].run())
-    monitor_task = asyncio.create_task(dp["monitor"].run()) if config.admins else None
+    monitor_task = asyncio.create_task(dp["monitor"].run()) if config.admin_user_id is not None else None
     try:
         await web.TCPSite(runner, "0.0.0.0", config.webhook_port).start()
         if config.webhook_url:

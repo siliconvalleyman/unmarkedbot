@@ -13,7 +13,7 @@ See the [media recognition validation report](benchmarks/smart-recognition-repor
 ## Deploy with Docker Compose
 
 1. Install Docker Engine and Compose v2 on a Linux host, or use Docker Desktop with Linux containers.
-2. Copy `.env.example` to `.env`. Set `BOT_TOKEN` from [@BotFather](https://t.me/BotFather), a random hex `POSTGRES_PASSWORD`, your numeric `OWNER_TELEGRAM_ID`, and `SUPPORT_CONTACT`. Configure contact information in the bot profile as well.
+2. Copy `.env.example` to `.env`. Set `BOT_TOKEN` from [@BotFather](https://t.me/BotFather), a random hex `POSTGRES_PASSWORD`, your numeric `ADMIN_USER_ID`, and `SUPPORT_CONTACT`. Configure contact information in the bot profile as well.
 3. Start the services.
 
    ```sh
@@ -53,7 +53,7 @@ Telegram permits new multipart uploads of up to 50 MB through its cloud Bot API 
 | Environment variable | Default or purpose |
 | --- | --- |
 | `BOT_TOKEN`, `POSTGRES_PASSWORD` | Required BotFather token and Compose database password. Use a random hex database password or supply an explicitly escaped DSN. |
-| `OWNER_TELEGRAM_ID`, `SUPPORT_CONTACT` | The sole owner's numeric Telegram ID and the support contact. |
+| `ADMIN_USER_ID`, `SUPPORT_CONTACT` | The sole owner's numeric Telegram ID and the support contact. |
 | `DATABASE_URL`, `REDIS_URL` | Compose uses its private PostgreSQL and Redis. Override for local development and testing. Use PostgreSQL with `postgresql+asyncpg://`. |
 | `MAX_LINKS`, `MAX_ATTACHMENTS` | Per-message and per-post processing safeguards. Defaults are 5 unique URLs and 10 attachments. Additional messages can be sent immediately through the same queue. |
 | `WORKER_CONCURRENCY`, `PROCESSOR_CONCURRENCY` | 3 simultaneous jobs in each service. Size them to the host and planned worker replicas. |
@@ -82,7 +82,7 @@ Telegram permits new multipart uploads of up to 50 MB through its cloud Bot API 
 
 ## Owner control center
 
-Set `OWNER_TELEGRAM_ID` to the owner's numeric Telegram user ID and open the bot's private chat with that account. `/admin` opens the panel. A single legacy `ADMIN_IDS` value works as a fallback. A legacy list containing multiple distinct IDs disables administration until `OWNER_TELEGRAM_ID` is configured. The bot and worker must share the owner configuration.
+Set `ADMIN_USER_ID` to the owner's numeric Telegram user ID and open the bot's private chat with that account. `/admin` opens the panel. Administration is disabled when `ADMIN_USER_ID` is absent or invalid. Set this variable explicitly when upgrading from deployments that used a different owner setting. The bot and worker must share the owner configuration. The bot removes command shortcuts for the previous recorded owner. For upgrades it also clears scopes for former owners found in retained audit history. A scope from an older deployment whose owner is absent from that history can be cleared with Telegram's `deleteMyCommands` for that chat. Access still follows the current owner setting.
 
 - **Обзор** and **Пользователи** show observed users, rolling 1/7/30-day activity, new users today, current work, outcomes and delivery latency. Success rate uses completed successes and failures. The overview percentiles use successful observations from the past 24 hours.
 - **Загрузки** exports UTF-8 CSV for today, yesterday, the last 7 or 30 calendar days, or all available recorded history. Report dates and daily buckets use UTC. A new day starts at 00:00 UTC. Daily aggregates preserve terminal counts and measured delivery durations after detailed history expires. After 400 days, daily download aggregates are combined into an archive bucket that contributes to all-time totals. Days purged before migration 0005 cannot be recovered.

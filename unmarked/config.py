@@ -1,7 +1,8 @@
+import re
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 MB = 1_000_000
@@ -19,8 +20,7 @@ class Config(BaseSettings):
         default="postgresql+asyncpg://unmarked:unmarked@127.0.0.1:5432/unmarked", repr=False
     )
     redis_url: str = Field(default="redis://127.0.0.1:6379/0", repr=False)
-    owner_telegram_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
-    admin_ids: str = ""
+    admin_user_id: int | None = Field(default=None, repr=False)
     admin_monitor_seconds: int = Field(30, ge=10, le=300)
     admin_alert_cooldown: int = Field(1800, ge=60, le=86400)
     admin_alert_min_samples: int = Field(10, ge=2, le=1000)
@@ -73,19 +73,16 @@ class Config(BaseSettings):
             not self.webhook_url.startswith("https://") or len(self.webhook_secret) < 24
         ):
             raise ValueError("WEBHOOK_URL needs HTTPS and WEBHOOK_SECRET needs at least 24 characters")
-        if any(
-            not item.isdecimal() or len(item) > 19 or not 0 < int(item) <= 2**63 - 1
-            for item in self.admin_ids.replace(",", " ").split()
-        ):
-            raise ValueError("ADMIN_IDS must contain positive Telegram numeric user IDs")
         return self
 
-    @property
-    def admins(self) -> set[int]:
-        if self.owner_telegram_id:
-            return {self.owner_telegram_id}
-        legacy = {int(item) for item in self.admin_ids.replace(",", " ").split()}
-        return legacy if len(legacy) == 1 else set()
+    @field_validator("admin_user_id", mode="before")
+    @classmethod
+    def parse_admin_user_id(cls, value: object) -> int | None:
+        if type(value) is str and re.fullmatch(r"[1-9][0-9]{0,18}", value):
+            value = int(value)
+        if type(value) is int and 0 < value <= 2**63 - 1:
+            return value
+        return None
 
     @property
     def extra_hosts(self) -> tuple[str, ...]:

@@ -5,6 +5,7 @@ from sqlalchemy import JSON, bindparam, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from unmarked.admin_auth import require_owner
 from unmarked.config import Config
 from unmarked.errors import Code, Failure
 from unmarked.models import (
@@ -155,6 +156,8 @@ class Repository:
         presentation: dict[str, str | bool | float] | None = None,
         audit: Audit | None = None,
     ) -> Job:
+        if audit is not None:
+            require_owner(self.config, audit.admin_id)
         async with self.sessions.begin() as db:
             user, _, maintenance, enabled = (
                 await db.execute(self.download_access(user_id, link.platform).with_for_update(of=User))

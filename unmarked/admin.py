@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from unmarked import admin_views as views
+from unmarked.admin_auth import AdminAuthorization, is_owner, require_owner
 from unmarked.admin_controls import cache_state, control
 from unmarked.analytics import PERIODS, active_users, csv_report, report
 from unmarked.broadcast import create_draft
@@ -48,16 +49,14 @@ SECTIONS = {
     "service": "Управление сервисом",
 }
 router = Router(name="admin")
-router.message.filter(F.chat.type == "private")
+authorization = AdminAuthorization()
+router.message.middleware(authorization)
+router.callback_query.middleware(authorization)
 
 
 class AdminState(StatesGroup):
     input = State()
     confirm = State()
-
-
-def authorized(user_id: int, admins: set[int]) -> bool:
-    return user_id in admins
 
 
 def admin_button(name: str, callback: str):
@@ -82,10 +81,9 @@ async def edit_panel(message: Message, view: Screen):
         await view.edit(message.bot, message.chat.id, message.message_id)
 
 
-@router.message(Command("admin"))
-async def open_admin(message: Message, state: FSMContext, config, repo):
-    if not message.from_user or not authorized(message.from_user.id, config.admins):
-        return
+@router.message(Command("admin", ignore_case=True))
+async def open_admin(message: Message, state: FSMContext, repo):
+    assert message.from_user
     await state.clear()
     try:
         async with repo.sessions.begin() as db:
@@ -99,14 +97,7 @@ async def open_admin(message: Message, state: FSMContext, config, repo):
 async def actions(query: CallbackQuery, state: FSMContext, config, repo, queue, monitor, lang: str):
     user = query.from_user.id
     message = query.message
-    if (
-        not authorized(user, config.admins)
-        or not isinstance(message, Message)
-        or message.chat.id != user
-        or message.chat.type != "private"
-    ):
-        await query.answer()
-        return
+    assert isinstance(message, Message)
     action = (query.data or "")[2:]
     if action in ("home", "abort", "exit"):
         await state.clear()
@@ -355,7 +346,7 @@ async def actions(query: CallbackQuery, state: FSMContext, config, repo, queue, 
         )
     elif action.startswith(("ban:", "unban:")):
         change, value = action.split(":", 1)
-        if ID.fullmatch(value) and int(value) <= 2**63 - 1 and int(value) not in config.admins:
+        if ID.fullmatch(value) and int(value) <= 2**63 - 1 and not is_owner(config, int(value)):
             await confirm(
                 message,
                 state,
@@ -390,8 +381,7 @@ async def confirm(
 
 @router.message(AdminState.input, F.text, ~F.text.startswith("/"))
 async def admin_input(message: Message, state: FSMContext, config, repo, queue):
-    if not message.from_user or not authorized(message.from_user.id, config.admins):
-        return
+    assert message.from_user
     data = await state.get_data()
     action = data.get("action")
     text = (message.text or "").strip()
@@ -436,7 +426,7 @@ async def admin_input(message: Message, state: FSMContext, config, repo, queue):
             return
         await state.clear()
         buttons = []
-        if user.id not in config.admins:
+        if not is_owner(config, user.id):
             buttons = [
                 [
                     button(
@@ -470,8 +460,7 @@ async def upsert_setting(db, key: str, value) -> None:
 
 
 async def apply_change(repo, admin: int, change: str, value):
-    if not authorized(admin, repo.config.admins):
-        raise Failure(Code.BANNED)
+    require_owner(repo.config, admin)
     async with repo.sessions.begin() as db:
         target = None
         if change == "maintenance":
@@ -482,7 +471,7 @@ async def apply_change(repo, admin: int, change: str, value):
                 raise Failure(Code.EXPIRED)
             await db.merge(Platform(name=target, enabled=enabled))
         elif change in ("ban", "unban"):
-            if value in repo.config.admins:
+            if is_owner(repo.config, value):
                 raise Failure(Code.RESTRICTED)
             account = await db.get_one(User, value, with_for_update=True)
             target = str(value)

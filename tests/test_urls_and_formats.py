@@ -2,7 +2,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from unmarked.admin import authorized
 from unmarked.egress import parse_request, resolve_public
 from unmarked.errors import Code, Failure, extract_failure
 from unmarked.formats import choices
@@ -240,4 +239,3 @@ def test_localization_and_errors():
     assert extract_failure("HTTP Error 429").code == Code.RATE
     assert provider_rate("30").retry_after == 30
     assert provider_rate("bad-header").retry_after == 0
-    assert authorized(100, {100}) and not authorized(101, {100})

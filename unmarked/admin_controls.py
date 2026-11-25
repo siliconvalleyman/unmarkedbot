@@ -7,6 +7,7 @@ from datetime import datetime
 from redis.exceptions import RedisError
 from sqlalchemy import delete, text
 
+from unmarked.admin_auth import require_owner
 from unmarked.errors import RETRYABLE, Code, Failure
 from unmarked.models import Alias, Audit, Cache, History, Job, Setting
 from unmarked.monitor import CLEANUP
@@ -25,8 +26,7 @@ END
 
 
 async def control(repo, queue, owner, action, value):
-    if owner not in repo.config.admins:
-        raise Failure(Code.BANNED)
+    require_owner(repo.config, owner)
     if action == "retry_job":
         await retry_job(repo, queue, owner, value)
         return
@@ -81,12 +81,11 @@ async def control(repo, queue, owner, action, value):
     elif action == "recover_queue":
         await queue.publish_batch(await repo.active_jobs())
     elif action == "cleanup":
-        await queue.redis.set(CLEANUP, str(timestamp.timestamp()), nx=True, ex=300)
+        await queue.redis.set(CLEANUP, str(owner), ex=300)
 
 
 async def retry_job(repo, queue, owner, request_id):
-    if owner not in repo.config.admins:
-        raise Failure(Code.BANNED)
+    require_owner(repo.config, owner)
     raw = await queue.redis.get(f"unmarked:retry:{request_id}")
     if not raw:
         raise Failure(Code.EXPIRED)

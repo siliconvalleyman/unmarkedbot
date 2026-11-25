@@ -14,6 +14,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
+from unmarked.admin_auth import require_owner
 from unmarked.config import Config
 from unmarked.errors import Failure, log
 from unmarked.i18n import admin_text
@@ -35,6 +36,7 @@ class Broadcaster:
             item = await db.scalar(
                 select(Broadcast)
                 .where(
+                    Broadcast.admin_id == self.config.admin_user_id,
                     Broadcast.state.in_(("queued", "running")),
                     or_(Broadcast.lease_until.is_(None), Broadcast.lease_until < now()),
                 )
@@ -76,6 +78,7 @@ class Broadcaster:
         return False
 
     async def deliver(self, item, owner: str):
+        require_owner(self.config, item.admin_id)
         pause = 1 / self.config.broadcast_per_second
         while not self.stop.is_set():
             async with self.repo.sessions() as db:
@@ -127,6 +130,8 @@ class Broadcaster:
                 await asyncio.sleep(pause)
 
     async def run(self):
+        if self.config.admin_user_id is None:
+            return
         while not self.stop.is_set():
             owner = uuid4().hex
             try:
@@ -139,6 +144,7 @@ class Broadcaster:
 
 
 async def create_draft(repo: Repository, admin: int, text: str) -> str:
+    require_owner(repo.config, admin)
     async with repo.sessions.begin() as db:
         last_user = await db.scalar(select(func.max(User.id))) or 0
         item = Broadcast(id=uuid4().hex, admin_id=admin, message=text, state="draft", last_user=last_user)

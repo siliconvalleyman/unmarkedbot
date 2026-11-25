@@ -3,6 +3,8 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from unmarked.admin_views import diagnostic, sample_status
 from unmarked.config import Config
 from unmarked.diagnostics import Trace
@@ -12,10 +14,11 @@ from unmarked.resources import Resources
 from unmarked.timing import phase
 
 
-def test_owner_is_single_numeric_id_even_with_legacy_configuration():
-    assert Config(_env_file=None, owner_telegram_id=21, admin_ids="22, 23").admins == {21}
-    assert Config(_env_file=None, admin_ids="22, 23").admins == set()
-    assert Config(_env_file=None, admin_ids="22").admins == {22}
+def test_missing_admin_id_ignores_legacy_environment(monkeypatch):
+    monkeypatch.delenv("ADMIN_USER_ID", raising=False)
+    monkeypatch.setenv("ADMIN_IDS", "22")
+    monkeypatch.setenv("OWNER_TELEGRAM_ID", "23")
+    assert Config(_env_file=None).admin_user_id is None
 
 
 def test_trace_and_error_view_allowlist_diagnostics():
@@ -44,7 +47,7 @@ def test_trace_and_error_view_allowlist_diagnostics():
 
 
 async def test_incident_deduplication_and_recovery():
-    config = Config(_env_file=None, owner_telegram_id=99)
+    config = Config(_env_file=None, admin_user_id=99)
     bot = AsyncMock()
     redis = AsyncMock()
     monitor = Monitor(config, None, SimpleNamespace(redis=redis), bot)
@@ -71,3 +74,56 @@ def test_platform_thresholds_and_resource_sampling():
     current = Resources(2, 15, 20, 4_000_000, 3, 9_000)
     assert utilization(None, old) == (None, 50, None)
     assert utilization(old, current) == (50, 75, 4_000)
+
+
+@pytest.mark.parametrize(
+    "value", ["", "alice", "@alice", "12,34", "12 34", "-1", "+1", "0", "1.0", "²", "9223372036854775808"]
+)
+def test_invalid_admin_setting_disables_access_without_breaking_startup(monkeypatch, value):
+    monkeypatch.setenv("ADMIN_USER_ID", value)
+    assert Config(_env_file=None).admin_user_id is None
+
+
+async def test_admin_middleware_checks_actor_chat_origin_and_callback_markup():
+    from aiogram.types import Update
+
+    from unmarked.admin_auth import AdminAuthorization
+
+    guard = AdminAuthorization()
+    actor = {"id": 99, "first_name": "Owner", "username": "owner", "is_bot": False}
+    bot = {"id": 22, "first_name": "Bot", "is_bot": True}
+    message = {
+        "message_id": 1,
+        "date": 1,
+        "chat": {"id": 99, "type": "private"},
+        "from": bot,
+        "reply_markup": {"inline_keyboard": [[{"text": "Overview", "callback_data": "a:stats"}]]},
+    }
+    owner = Config(_env_file=None, admin_user_id=99)
+
+    async def allowed(payload, config=owner):
+        handler = AsyncMock()
+        update = Update.model_validate({"update_id": 1, **payload})
+        await guard(handler, update, {"config": config, "bot": SimpleNamespace(id=22)})
+        return bool(handler.await_count)
+
+    request = {**message, "text": "/ADMIN", "from": actor}
+    assert await allowed({"message": request})
+    assert not await allowed({"message": request}, Config(_env_file=None, admin_user_id="bad"))
+    assert not await allowed({"message": {**request, "from": {**actor, "id": 100}}})
+    assert not await allowed(
+        {"message": {**request, "chat": {"id": 99, "type": "supergroup", "title": "Group"}}}
+    )
+    assert not await allowed({"message": {**request, "chat": {"id": 100, "type": "private"}}})
+    assert not await allowed({"message": {**request, "from": {**actor, "is_bot": True}}})
+
+    callback = {"id": "1", "chat_instance": "chat", "from": actor, "data": "a:stats", "message": message}
+    assert await allowed({"callback_query": callback})
+    assert not await allowed({"callback_query": {**callback, "data": "a:maintenance"}})
+    assert not await allowed({"callback_query": {**callback, "from": {**actor, "id": 100}}})
+    assert not await allowed({"callback_query": {**callback, "message": {**message, "from": actor}}})
+    assert not await allowed(
+        {"callback_query": {**callback, "message": {**message, "from": {**bot, "id": 23}}}}
+    )
+    assert not await allowed({"callback_query": {**callback, "message": {**message, "date": 0}}})
+    assert not await allowed({"callback_query": {**callback, "message": None, "inline_message_id": "inline"}})
