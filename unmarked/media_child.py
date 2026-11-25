@@ -20,6 +20,7 @@ from unmarked.gallery import (
     resolve_link,
     threads_items,
 )
+from unmarked.progress import TransferProgress
 from unmarked.timing import TIMINGS as TIMINGS
 from unmarked.timing import phase
 from unmarked.transcode import audio_file, image_file, thumbnail, video_file
@@ -63,7 +64,8 @@ def fetch(session, url: str, target: Path, ceiling: int, *, progress: Path | Non
         if response.status_code != 200:
             raise Failure(Code.UNAVAILABLE)
         length = response.headers.get("content-length", "")
-        total = int(length) if length.isdecimal() else 0
+        identity = response.headers.get("Content-Encoding", "identity").lower() == "identity"
+        total = int(length) if identity and length.isdecimal() else 0
         if total > ceiling:
             raise Failure(Code.SIZE)
         with target.open("wb") as output:
@@ -71,6 +73,7 @@ def fetch(session, url: str, target: Path, ceiling: int, *, progress: Path | Non
             rate = BANDWIDTH.get()
             started = time.monotonic()
             updated = started
+            sampled_bytes = 0
             for chunk in response.iter_content(262144):
                 count += len(chunk)
                 if count > ceiling:
@@ -78,17 +81,22 @@ def fetch(session, url: str, target: Path, ceiling: int, *, progress: Path | Non
                 with phase("disk_write_io"):
                     output.write(chunk)
                 current = time.monotonic()
-                if progress and total and current - updated >= 1:
-                    write_progress(progress, min(99, count * 100 // total))
-                    updated = current
-                if rate and (pause := count / rate - (time.monotonic() - started)) > 0:
+                if rate and (pause := count / rate - (current - started)) > 0:
                     time.sleep(pause)
+                    current = time.monotonic()
+                if progress and current - updated >= 1:
+                    speed = int((count - sampled_bytes) / (current - updated)) or None
+                    value = min(100, count * 100 // total) if total else None
+                    write_progress(progress, TransferProgress(value, speed))
+                    updated, sampled_bytes = current, count
 
 
-def write_progress(path: Path, value: int) -> None:
-    # A failed progress write cannot invalidate a completed fragment.
+def write_progress(path: Path, value: TransferProgress) -> None:
+    # Ignore a failed status write while the media transfer continues.
     with contextlib.suppress(OSError):
-        path.write_text(str(value), encoding="ascii")
+        pending = path.with_suffix(".tmp")
+        pending.write_text(value.encode(), encoding="ascii")
+        pending.replace(path)
 
 
 def gallery_for(link: Link, session, config: Config) -> list[Attachment]:
@@ -176,14 +184,16 @@ def process(request: dict, work: Path, config: Config) -> dict:
             nonlocal last_progress
             if event.get("status") != "downloading":
                 return
-            total = event.get("total_bytes") or event.get("total_bytes_estimate")
+            total = positive(event.get("total_bytes"))
             downloaded = event.get("downloaded_bytes", 0)
             if downloaded > budget:
                 raise Failure(Code.DISK)
             timestamp = time.monotonic()
-            if total and timestamp - last_progress >= 0.5:
+            if timestamp - last_progress >= 1:
                 last_progress = timestamp
-                write_progress(work / "progress", max(0, min(99, int(100 * downloaded / total))))
+                value = max(0, min(100, int(100 * downloaded / total))) if total else None
+                speed = int(positive(event.get("speed")) or 0) or None
+                write_progress(work / "progress", TransferProgress(value, speed))
 
         params = {
             "logger": Quiet(),
@@ -255,7 +265,7 @@ def process(request: dict, work: Path, config: Config) -> dict:
                 if mode == "inspect":
                     if len(entries) != 1:
                         raise Failure(Code.FORMAT)
-                    result = inspect(entries[0], media_id, limit, work, session)
+                    result = inspect(entries[0], media_id)
                     if public and (saved := snapshot(entries[0], media_id, limit)):
                         result["_snapshot"] = saved
                     return result
@@ -287,24 +297,14 @@ def process(request: dict, work: Path, config: Config) -> dict:
             }
 
 
-def inspect(info: dict, media_id: str, limit: int, work: Path, session) -> dict:
+def inspect(info: dict, media_id: str) -> dict:
     formats = choices(info)
     if not formats:
         raise Failure(Code.FORMAT)
-    poster = None
-    if isinstance(info.get("thumbnail"), str):
-        try:
-            poster_source = work / "poster-source"
-            fetch(session, info["thumbnail"], poster_source, 5 * MB)
-            image_file(poster_source, work / "poster.jpg", maximum=1280, budget=2 * MB)
-            poster = "poster.jpg"
-        except (Failure, requests.RequestException):
-            pass
     return {
         "media_id": media_id,
         "title": str(info.get("title") or "")[:180],
         "duration": int(positive(info.get("duration")) or 0),
-        "poster": poster,
         "choices": [option.dict() for option in formats],
     }
 
@@ -464,7 +464,7 @@ def get_stream(ydl, entry: dict, formats: dict, option: Choice, main: Path, extr
 
 @phase("processing")
 def convert(raw: Path, audio: Path | None, kind: str, work: Path, index: int, limit: int, optimize: bool):
-    write_progress(work / "progress", -1)
+    write_progress(work / "progress", TransferProgress(preparing=True))
     ext = {"photo": "jpg", "video": "mp4", "original": "mka"}.get(kind, kind)
     output = work / f"media-{index}.{ext}"
     details: dict = {}

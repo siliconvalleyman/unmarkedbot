@@ -253,7 +253,7 @@ def make_app(config: Config) -> web.Application:
                         snapshots.move_to_end(link.url)
                         while len(snapshots) > 192:
                             snapshots.popitem(last=False)
-                keep = "files" in result or bool(result.get("poster"))
+                keep = "files" in result
                 return web.json_response(result)
             except (OSError, ValueError):
                 return web.json_response({"error": Code.PROCESS.value})

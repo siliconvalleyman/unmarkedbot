@@ -296,7 +296,6 @@ async def telegram_ui(services, monkeypatch):
     dp = dispatcher(repo.config, repo, queue, bot)
     calls, messages = [], {}
     events, outgoing = count(1), count(100)
-    options = SimpleNamespace(reject_poster=False)
 
     def chat(user):
         return {"id": user, "type": "private"}
@@ -327,8 +326,6 @@ async def telegram_ui(services, monkeypatch):
         elif isinstance(method, EditMessageCaption):
             record.update(photo=previous["photo"], caption=method.caption)
         elif isinstance(method, (SendPhoto, EditMessageMedia)):
-            if isinstance(method, EditMessageMedia) and options.reject_poster:
-                raise TelegramBadRequest(method=method, message="photo invalid")
             record["photo"] = [{"file_id": "photo-id", "file_unique_id": "photo", "width": 10, "height": 10}]
             record["caption"] = (
                 method.media.caption if isinstance(method, EditMessageMedia) else method.caption
@@ -387,7 +384,6 @@ async def telegram_ui(services, monkeypatch):
             feed=feed,
             messages=messages,
             buttons=buttons,
-            options=options,
         )
     finally:
         await bot.session.close()
@@ -401,25 +397,33 @@ async def test_russian_navigation_and_admin_panels_edit_in_place(services, teleg
     user = 810
     mid = await ui.feed(user, "/start")
     assert ui.messages[user, mid]["text"].startswith("<b>Unmarked Robot</b>")
+    assert not ui.buttons(user, mid)
     sections = {
-        "n:help": "Как пользоваться",
+        "n:help": "Как скачать",
         "n:terms": "Условия",
         "n:privacy": "Конфиденциальность",
         "n:profile": "О загрузках",
-        "n:settings": "Настройки",
-        "n:language": "Язык интерфейса",
+        "n:settings": "Язык",
+        "n:language": "Язык",
         "n:support": "Поддержка",
     }
     for data, heading in sections.items():
         assert await ui.feed(user, data=data, message_id=mid) == mid
         assert ui.messages[user, mid]["text"].startswith(f"<b>{heading}")
-        assert "n:home" in ui.buttons(user, mid)
+        assert "n:home" not in ui.buttons(user, mid)
+        if data == "n:help":
+            assert set(ui.buttons(user, mid)) == {"n:support"}
+        if data in ("n:settings", "n:language"):
+            assert set(ui.buttons(user, mid)) == {"l:ru", "l:en", "l:uz"}
     await ui.feed(user, data="l:en", message_id=mid)
     assert await repo.language(user) == "en"
     await ui.feed(user, data="n:home", message_id=mid)
     assert "Send a public link" in ui.messages[user, mid]["text"]
     await ui.feed(user, data="l:ru", message_id=mid)
     assert "Русский ✓" == ui.buttons(user, mid)["l:ru"]
+    before = len(ui.calls)
+    await ui.feed(user, data="l:ru", message_id=mid)
+    assert len(ui.calls) == before + 1 and isinstance(ui.calls[-1], AnswerCallbackQuery)
     await ui.feed(user, data="invalid", message_id=mid)
     assert isinstance(ui.calls[-1], AnswerCallbackQuery) and ui.calls[-1].show_alert
     assert sum(isinstance(call, SendMessage) for call in ui.calls) == 1
@@ -439,6 +443,28 @@ async def test_russian_navigation_and_admin_panels_edit_in_place(services, teleg
     assert await repo.get_setting("maintenance")
     await ui.feed(909, data="a:exit", message_id=admin)
     assert ui.messages[909, admin]["text"].startswith("<b>Unmarked Robot</b>")
+
+
+async def test_information_commands_and_cancel_without_an_active_job(telegram_ui):
+    ui = telegram_ui
+    user = 815
+    headings = {
+        "/help": "Как скачать",
+        "/profile": "О загрузках",
+        "/language": "Язык",
+        "/settings": "Язык",
+        "/support": "Поддержка",
+        "/terms": "Условия использования",
+        "/privacy": "Конфиденциальность",
+        "/cancel": "Активных загрузок нет.",
+    }
+    for command, heading in headings.items():
+        mid = await ui.feed(user, command)
+        assert ui.messages[user, mid]["text"].startswith(f"<b>{heading}</b>")
+        assert "n:home" not in ui.buttons(user, mid)
+    mid = await ui.feed(user, "Привет")
+    assert ui.messages[user, mid]["text"] == "Отправьте ссылку на открытую публикацию."
+    assert set(ui.buttons(user, mid)) == {"n:help"}
 
 
 async def test_new_chat_can_send_a_burst_and_legacy_invoices_are_declined(services, telegram_ui):
@@ -474,11 +500,11 @@ async def test_new_chat_can_send_a_burst_and_legacy_invoices_are_declined(servic
         assert await db.get(User, 814) is None
 
 
-async def test_youtube_preview_video_audio_cache_and_cancellation(services, telegram_ui, monkeypatch):
+async def test_youtube_text_selector_video_audio_cache_and_cancellation(services, telegram_ui, monkeypatch):
     from aiogram.methods import (
         AnswerCallbackQuery,
-        EditMessageCaption,
         EditMessageMedia,
+        EditMessageText,
         SendAudio,
         SendVideo,
     )
@@ -507,7 +533,16 @@ async def test_youtube_preview_video_audio_cache_and_cancellation(services, tele
         kind = "video" if job.output.isdecimal() else "audio"
         return {
             "media_id": "youtube-fixture",
-            "files": [{"kind": kind, "path": "media-0.mp4", "size": 100, "has_audio": kind == "video"}],
+            "files": [
+                {
+                    "kind": kind,
+                    "path": "media-0.mp4",
+                    "size": 100,
+                    "has_audio": kind == "video",
+                    "width": 640,
+                    "height": 360,
+                }
+            ],
         }
 
     async with ClientSession() as session:
@@ -520,9 +555,10 @@ async def test_youtube_preview_video_audio_cache_and_cancellation(services, tele
         assert (await repo.job(token)).output == "inspect"
         assert await queue.next() == token
         await worker.run_one(token)
-        assert getattr(ui.calls[-1], "message_id") == first and isinstance(ui.calls[-1], EditMessageMedia)
-        assert "&lt;Video &amp; audio&gt;" in ui.messages[820, first]["caption"]
-        assert "1:01:01" in ui.messages[820, first]["caption"]
+        assert getattr(ui.calls[-1], "message_id") == first and isinstance(ui.calls[-1], EditMessageText)
+        assert "&lt;Video &amp; audio&gt;" in ui.messages[820, first]["text"]
+        assert "1:01:01" in ui.messages[820, first]["text"]
+        assert f"h:{token}" not in ui.buttons(820, first)
         assert {"360", "720", "mp3", "m4a"} == {
             key.rsplit(":", 1)[-1] for key in ui.buttons(820, first) if key.startswith("f:")
         }
@@ -530,12 +566,12 @@ async def test_youtube_preview_video_audio_cache_and_cancellation(services, tele
         assert isinstance(ui.calls[-1], AnswerCallbackQuery) and ui.calls[-1].show_alert
         assert (await repo.job(token)).state == "waiting"
         await ui.feed(820, data=f"f:{token}:360", message_id=first)
-        assert isinstance(ui.calls[-1], EditMessageCaption)
+        assert isinstance(ui.calls[-1], EditMessageText)
         assert await queue.next() == token
         await worker.run_one(token)
         assert (820, first) not in ui.messages
         sent = next(call for call in ui.calls if isinstance(call, SendVideo))
-        assert sent.caption == "Файл готов" and not isinstance(sent.video, str)
+        assert sent.caption == "Видео · 360p" and not isinstance(sent.video, str)
 
         warm = await ui.feed(821, FIRST)
         second = await queue.next()
@@ -548,13 +584,13 @@ async def test_youtube_preview_video_audio_cache_and_cancellation(services, tele
 
         audio = await ui.feed(822, FIRST)
         third = await queue.next()
-        ui.options.reject_poster = True
         await worker.run_one(third)
         assert "text" in ui.messages[822, audio]
         await ui.feed(822, data=f"f:{third}:m4a", message_id=audio)
         assert await queue.next() == third
         await worker.run_one(third)
-        assert any(isinstance(call, SendAudio) and call.caption == "Файл готов" for call in ui.calls)
+        assert any(isinstance(call, SendAudio) and call.caption == "Аудио · M4A" for call in ui.calls)
+        assert not any(isinstance(call, EditMessageMedia) for call in ui.calls)
         assert (822, audio) not in ui.messages
 
         cancelled = await ui.feed(823, FIRST)
@@ -596,7 +632,7 @@ async def test_youtube_preview_video_audio_cache_and_cancellation(services, tele
 async def test_automatic_platform_delivery_has_no_format_confirmation(
     services, telegram_ui, monkeypatch, url
 ):
-    from aiogram.methods import EditMessageMedia, SendMessage, SendPhoto
+    from aiogram.methods import DeleteMessage, EditMessageMedia, EditMessageText, SendMessage, SendPhoto
     from aiohttp import ClientSession
 
     from unmarked.worker import Worker
@@ -624,8 +660,13 @@ async def test_automatic_platform_delivery_has_no_format_confirmation(
     assert (user, message_id) not in ui.messages
     assert (await repo.job(token)).state == "success"
     assert sum(isinstance(call, SendMessage) for call in ui.calls) == 1
-    assert any(isinstance(call, SendPhoto) and call.caption == "Файл готов" for call in ui.calls)
+    photo = next(call for call in ui.calls if isinstance(call, SendPhoto))
+    assert photo.caption == "Фото"
     assert not any(isinstance(call, EditMessageMedia) for call in ui.calls)
+    edits = [call for call in ui.calls if isinstance(call, EditMessageText)]
+    assert len(edits) <= 1 and all(call.message_id == message_id for call in edits)
+    deleted = next(call for call in ui.calls if isinstance(call, DeleteMessage))
+    assert deleted.message_id == message_id and ui.calls.index(photo) < ui.calls.index(deleted)
 
 
 async def test_failure_feedback_retry_and_lower_quality_reuse_the_status(services, telegram_ui, monkeypatch):
@@ -676,7 +717,7 @@ async def test_failure_feedback_retry_and_lower_quality_reuse_the_status(service
         assert await queue.next() == token
         request.side_effect = Failure(Code.SIZE)
         await worker.run_one(token)
-        assert "Ограничение Telegram на один файл" in ui.messages[user, mid]["text"]
+        assert "Файл слишком большой для Telegram." in ui.messages[user, mid]["text"]
         assert f"q:{token}" in ui.buttons(user, mid)
         await ui.feed(user, data=f"q:{token}", message_id=mid)
         fresh = await queue.next()
@@ -708,8 +749,8 @@ async def test_real_measured_progress_is_throttled_and_transitions_to_preparatio
     monkeypatch.setattr(worker_module, "PROGRESS_INTERVAL", 0.015)
 
     async def process(request):
-        for value in (21, 23, 55, -1, -1):
-            (tmp_path / "progress").write_text(str(value), encoding="ascii")
+        for value in ("21 1200000", "23 1250000", "55 1900000", "- 850000", "-1", "-1"):
+            (tmp_path / "progress").write_text(value, encoding="ascii")
             await asyncio.sleep(0.06)
         return web.json_response({"media_id": "fixture", "timings": {"download": 0.15}})
 
@@ -721,9 +762,10 @@ async def test_real_measured_progress_is_throttled_and_transitions_to_preparatio
 
     assert result["media_id"] == "fixture"
     edits = [call for call in ui.calls if isinstance(call, EditMessageText)]
-    assert len(edits) == 3 and all(call.message_id == message_id for call in edits)
-    assert "Скачано 21%" in edits[0].text and "Скачано 55%" in edits[1].text
-    assert "Подготавливаю файл" in edits[2].text
+    assert len(edits) == 4 and all(call.message_id == message_id for call in edits)
+    assert "21% · 1,2 МБ/с" in edits[0].text and "55% · 1,9 МБ/с" in edits[1].text
+    assert "850 КБ/с" in edits[2].text and "%" not in edits[2].text
+    assert "Готовлю файл" in edits[3].text
     assert ui.buttons(user, message_id) == {f"c:{token}": "Отменить"}
 
 

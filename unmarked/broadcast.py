@@ -16,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from unmarked.config import Config
 from unmarked.errors import Failure, log
+from unmarked.i18n import admin_text
 from unmarked.models import Broadcast, User
 from unmarked.queue import Queue
 from unmarked.repository import Repository, now
@@ -101,7 +102,7 @@ class Broadcaster:
                 with contextlib.suppress(TelegramAPIError):
                     await self.bot.send_message(
                         item.admin_id,
-                        f"Broadcast complete\nDelivered {item.delivered} · Failed {item.failed}",
+                        admin_text("broadcast_done", delivered=item.delivered, failed=item.failed),
                     )
                 return
             for user in users:
@@ -121,7 +122,7 @@ class Broadcaster:
                     with contextlib.suppress(TelegramAPIError):
                         await self.bot.send_message(
                             item.admin_id,
-                            f"Broadcast in progress\nDelivered {item.delivered} · Failed {item.failed}",
+                            admin_text("broadcast_progress", delivered=item.delivered, failed=item.failed),
                         )
                 await asyncio.sleep(pause)
 

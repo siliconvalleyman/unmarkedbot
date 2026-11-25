@@ -15,7 +15,6 @@ from aiogram.exceptions import (
     TelegramForbiddenError,
     TelegramRetryAfter,
 )
-from aiogram.types import InputMediaPhoto, Message
 from aiohttp import ClientError, ClientSession, ClientTimeout
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
@@ -24,9 +23,17 @@ from unmarked.broadcast import Broadcaster
 from unmarked.config import Config
 from unmarked.delivery_cache import DeliveryCache
 from unmarked.errors import RETRYABLE, Code, Failure, configure_logging, log
-from unmarked.i18n import tr
-from unmarked.interface import action, download_error, format_screen, keyboard, progress, retry_actions
+from unmarked.interface import (
+    action,
+    download_error,
+    format_screen,
+    keyboard,
+    media_caption,
+    progress,
+    retry_actions,
+)
 from unmarked.metrics import Metrics
+from unmarked.progress import TransferProgress
 from unmarked.queue import Queue
 from unmarked.repository import Repository, digest, now
 from unmarked.telegram_io import (
@@ -152,12 +159,12 @@ class Worker:
             await remove_buttons(self.bot, job.user_id, job.menu_message)
         await self.failure_status(job, lang, code)
 
-    async def progress_status(self, job, lang: str, phase: str, *, value: int | None = None):
+    async def progress_status(self, job, lang: str, phase: str, *, transfer: TransferProgress | None = None):
         await status(
             self.bot,
             job.user_id,
             job.status_message,
-            progress(lang, job.id, phase, value=value),
+            progress(lang, job.id, phase, transfer=transfer),
             caption=bool((job.metadata_json or {}).get("caption")),
         )
 
@@ -222,7 +229,7 @@ class Worker:
                                 await self.process(job, owner, lang)
                                 return
                 cached = cached or await self.cache.document(key)
-            await self.show_menu(job, owner, lang, None, cached)
+            await self.show_menu(job, owner, lang, cached)
             return
         started = perf_counter()
         hit = await self.cache.lookup(job)
@@ -304,26 +311,15 @@ class Worker:
                 started = perf_counter()
                 async with self.processing:
                     self.metrics.observe("processor_wait", perf_counter() - started)
-                    downloading = (
-                        None
-                        if job.output == "inspect"
-                        else asyncio.create_task(self.progress_status(job, lang, "downloading"))
-                    )
-                    try:
-                        result = await self.request(endpoint, folder, job, lang)
-                    finally:
-                        if downloading:
-                            downloading.cancel()
-                            await asyncio.gather(downloading, return_exceptions=True)
+                    result = await self.request(endpoint, folder, job, lang)
             except Failure as exc:
                 if exc.code in (Code.NETWORK, Code.TIMEOUT) and job.output != "inspect":
                     await self.cache.put(self.cache.request_key(job) + ":failure", {"error": exc.code}, 2)
                 raise
             media_id = result["media_id"]
             if job.output == "inspect":
-                poster_id = await self.show_menu(job, owner, lang, folder, result)
+                await self.show_menu(job, owner, lang, result, verified_media=media_id)
                 menu = {key: result.get(key) for key in ("title", "duration", "choices")}
-                menu["poster_id"] = poster_id
                 await self.cache.put(self.cache.request_key(job) + ":menu", menu, 90)
                 return
             key = self.cache.file_key(job, media_id)
@@ -358,8 +354,7 @@ class Worker:
         started = perf_counter()
         request = asyncio.create_task(fetch())
         try:
-            previous = -PROGRESS_STEP
-            preparing = False
+            previous: TransferProgress | None = None
             while True:
                 done, _ = await asyncio.wait([request], timeout=PROGRESS_INTERVAL)
                 if done:
@@ -374,20 +369,19 @@ class Worker:
                     continue
 
                 def read_progress():
-                    with SpoolInput(folder, "progress", 6).open_checked() as progress:
-                        return min(99, max(-1, int(progress.read(6))))
+                    with SpoolInput(folder, "progress", 96).open_checked() as sample:
+                        return TransferProgress.decode(sample.read(96))
 
                 try:
-                    value = await asyncio.to_thread(read_progress)
+                    sample = await asyncio.to_thread(read_progress)
                 except (OSError, ValueError, Failure):
                     continue
-                if value == -1 and not preparing:
-                    await self.progress_status(job, lang, "preparing")
-                    preparing = True
-                elif value >= 0 and (preparing or value >= previous + PROGRESS_STEP):
-                    await self.progress_status(job, lang, "downloading", value=value)
-                    previous = value
-                    preparing = False
+                if request.done() or not sample.changed_since(previous, PROGRESS_STEP):
+                    continue
+                await self.progress_status(
+                    job, lang, "preparing" if sample.preparing else "downloading", transfer=sample
+                )
+                previous = sample
         finally:
             self.metrics.observe("processor_rpc", perf_counter() - started)
             if not request.done():
@@ -395,7 +389,7 @@ class Worker:
                 with contextlib.suppress(asyncio.CancelledError):
                     await request
 
-    async def show_menu(self, job, owner, lang, folder, result):
+    async def show_menu(self, job, owner, lang, result, *, verified_media=None):
         excluded = (job.metadata_json or {}).get("exclude_format")
         choices = [choice for choice in result["choices"] if choice["key"] != excluded]
         if not choices:
@@ -406,11 +400,7 @@ class Worker:
             result.get("title") or "",
             int(result["duration"]),
             choices,
-            self.config.upload_bytes,
         )
-        poster = result.get("poster_id")
-        if folder and result.get("poster"):
-            poster = SpoolInput(folder, result["poster"], 2_000_000)
         message_id = job.status_message
         if message_id is None:
             message = await self.bot.send_message(job.user_id, view.text, parse_mode="HTML")
@@ -418,25 +408,11 @@ class Worker:
         await self.repo.wait_for_selection(
             job.id,
             owner,
-            {"choices": choices},
+            {"choices": choices, "caption": bool((job.metadata_json or {}).get("caption"))},
             message_id,
-            verified_media=result.get("media_id") if folder else None,
+            verified_media=verified_media,
         )
         try:
-            if poster:
-                try:
-                    edited = await self.bot.edit_message_media(
-                        InputMediaPhoto(media=poster, caption=view.text, parse_mode="HTML"),
-                        chat_id=job.user_id,
-                        message_id=message_id,
-                        reply_markup=view.markup,
-                        request_timeout=self.config.telegram_control_timeout,
-                    )
-                    if isinstance(edited, Message) and edited.photo:
-                        return edited.photo[-1].file_id
-                    return poster if isinstance(poster, str) else None
-                except TelegramBadRequest:
-                    pass
             await view.edit(
                 self.bot, job.user_id, message_id, caption=bool((job.metadata_json or {}).get("caption"))
             )
@@ -444,7 +420,6 @@ class Worker:
             log.warning("format_menu_edit_failed")
             await self.repo.cancel(job.user_id, job.id)
             await self.failure_status(job, lang, Code.UPLOAD)
-        return None
 
     async def deliver(self, job, owner, items, folder, lang):
         uploading = None
@@ -485,7 +460,7 @@ class Worker:
             started = perf_counter()
             timings: dict[str, float] = {}
             try:
-                caption = tr(lang, "done") if index == len(items) - 1 else None
+                caption = media_caption(lang, item, job.output) if len(items) == 1 else None
                 _, file_id = await send_item(
                     self.bot,
                     job.user_id,

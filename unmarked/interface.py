@@ -5,13 +5,16 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 
+from unmarked.config import Config
 from unmarked.errors import RETRYABLE, Code
 from unmarked.formats import is_audio_output
 from unmarked.i18n import LANGUAGES, tr
+from unmarked.progress import TransferProgress
 
 BRAND = "Unmarked Robot"
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 REFORMAT = {Code.SIZE, Code.FORMAT, Code.DISK}
+SECTIONS = ("help", "terms", "privacy", "support", "language", "profile", "settings")
 
 
 def button(label: str, action: str) -> InlineKeyboardButton:
@@ -24,12 +27,6 @@ def keyboard(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
 
 def action(lang: str, label: str, data: str) -> InlineKeyboardButton:
     return button(tr(lang, label), data)
-
-
-def navigation(lang: str, parent: str = "home") -> list[list[InlineKeyboardButton]]:
-    if parent == "home":
-        return [[action(lang, "main_menu", "n:home")]]
-    return [[action(lang, "back", f"n:{parent}"), action(lang, "main_menu", "n:home")]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,38 +71,50 @@ def screen(title: str, body: str = "", rows: list[list[InlineKeyboardButton]] | 
 
 
 def home(lang: str) -> Screen:
-    return screen(
-        BRAND,
-        tr(lang, "start"),
-        [
-            [action(lang, "help_title", "n:help")],
-            [action(lang, "profile_title", "n:profile"), action(lang, "settings", "n:settings")],
-        ],
-    )
+    return screen(BRAND, tr(lang, "start"))
 
 
-def settings(lang: str) -> Screen:
-    return screen(
-        tr(lang, "settings"),
-        rows=[
-            [action(lang, "language_title", "n:language")],
-            [action(lang, "support_title", "n:support")],
-            *navigation(lang),
-        ],
-    )
-
-
-def languages(lang: str, *, changed: bool = False) -> Screen:
+def languages(lang: str) -> Screen:
     return screen(
         tr(lang, "language_title"),
-        tr(lang, "language_saved" if changed else "language"),
-        [[button(label + (" ✓" if code == lang else ""), f"l:{code}")] for code, label in LANGUAGES.items()]
-        + navigation(lang, "settings"),
+        rows=[
+            [button(label + (" ✓" if code == lang else ""), f"l:{code}") for code, label in LANGUAGES.items()]
+        ],
     )
 
 
-def progress(lang: str, job_id: str, phase: str, *, value: int | None = None) -> Screen:
-    detail = tr(lang, "progress_value", value=value) if value is not None else ""
+def section(name: str, lang: str, config: Config) -> Screen:
+    if name == "home":
+        return home(lang)
+    if name in ("settings", "language"):
+        return languages(lang)
+    if name == "profile":
+        return screen(tr(lang, "profile_title"), tr(lang, "profile", size=config.upload_bytes // 1_000_000))
+    if name == "support":
+        contact = config.support_contact
+        return screen(
+            tr(lang, "support_title"),
+            tr(lang, "support", contact=contact) if contact else tr(lang, "no_support"),
+        )
+    rows = [[action(lang, "support_title", "n:support")]] if name == "help" else None
+    return screen(tr(lang, name + "_title"), tr(lang, name, days=config.retention_days), rows)
+
+
+def progress(lang: str, job_id: str, phase: str, *, transfer: TransferProgress | None = None) -> Screen:
+    parts = []
+    if transfer and transfer.percent is not None:
+        parts.append(f"{transfer.percent}%")
+    if transfer and (speed := transfer.bytes_per_second):
+        if speed >= 1_000_000:
+            amount = f"{speed / 1_000_000:.1f}".removesuffix(".0")
+            if lang == "ru":
+                amount = amount.replace(".", ",")
+            parts.append(tr(lang, "speed_mb", value=amount))
+        elif speed >= 1000:
+            parts.append(tr(lang, "speed_kb", value=round(speed / 1000)))
+        else:
+            parts.append(tr(lang, "speed_b", value=speed))
+    detail = " · ".join(parts)
     return screen(tr(lang, phase), detail, [[action(lang, "cancel", f"c:{job_id}")]])
 
 
@@ -125,13 +134,12 @@ def download_error(
         rows.append([action(lang, "retry_button", f"r:{job_id}")])
     if code in (Code.PLATFORM, Code.URL):
         rows.append([action(lang, "help_title", "n:help")])
-    if code is Code.SIZE:
-        rows.append([action(lang, "profile_title", "n:profile")])
-    title = tr(lang, Code.CANCELLED if code is Code.CANCELLED else "error_title")
-    body = tr(lang, "menu_hint" if code is Code.CANCELLED else code)
+    if code is Code.BANNED:
+        rows.append([action(lang, "support_title", "n:support")])
+    body = tr(lang, code)
     if code is Code.SIZE and limit:
         body += "\n\n" + tr(lang, "file_limit", size=limit // 1_000_000)
-    return screen(title, body, rows + navigation(lang))
+    return Screen(escape(body), keyboard(rows) if rows else None)
 
 
 def retry_actions(code: Code, *, can_choose: bool, partial: bool) -> tuple[bool, bool]:
@@ -141,9 +149,7 @@ def retry_actions(code: Code, *, can_choose: bool, partial: bool) -> tuple[bool,
     )
 
 
-def format_screen(
-    lang: str, job_id: str, title: str, duration: int, choices: list[dict], upload_bytes: int
-) -> Screen:
+def format_screen(lang: str, job_id: str, title: str, duration: int, choices: list[dict]) -> Screen:
     video: list[InlineKeyboardButton] = []
     audio: list[InlineKeyboardButton] = []
     seen = set()
@@ -158,27 +164,31 @@ def format_screen(
             audio.append(button(label, f"f:{job_id}:{key}"))
         elif key == "video" or (key.isascii() and key.isdecimal()):
             label = tr(lang, "video") if key == "video" else f"{key}p"
-            if size := choice.get("size"):
-                amount = f"{max(size / 1_000_000, 0.1):.1f}".rstrip("0").rstrip(".")
-                if lang == "ru":
-                    amount = amount.replace(".", ",")
-                label += f" · {'<' if size < 100_000 else '~'}{amount} {tr(lang, 'mb')}"
             video.append(button(label, f"f:{job_id}:{key}"))
         seen.add(key)
-    rows = [video[index : index + 2] for index in range(0, len(video), 2)]
+    rows = [video[index : index + 3] for index in range(0, len(video), 3)]
     rows.extend(audio[index : index + 2] for index in range(0, len(audio), 2))
-    rows.append([action(lang, "cancel", f"c:{job_id}"), action(lang, "main_menu", f"h:{job_id}")])
+    rows.append([action(lang, "cancel", f"c:{job_id}")])
     minutes, seconds = divmod(duration, 60)
     hours, minutes = divmod(minutes, 60)
     timestamp = f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
-    hint = "choose" if video and audio else "quality" if video else "audio_title"
-    body = "\n\n".join(
-        part
-        for part in (
-            timestamp if duration else "",
-            tr(lang, hint),
-            tr(lang, "file_limit", size=upload_bytes // 1_000_000),
+    hint = tr(lang, "choose" if video and audio else "quality" if video else "audio_title")
+    detail = f"{timestamp} · {hint}" if duration else hint
+    return screen(title or hint, detail if title or duration else "", rows)
+
+
+def media_caption(lang: str, item: dict, output: str) -> str:
+    kind = item["kind"]
+    if kind == "video":
+        resolution = min(item.get("width") or 0, item.get("height") or 0)
+        return f"{tr(lang, 'video')} · {resolution}p" if resolution else tr(lang, "video")
+    if kind == "photo":
+        return tr(lang, "photo")
+    if kind == "audio" or is_audio_output(output):
+        format_name = output.removeprefix("a-").upper()
+        return (
+            f"{tr(lang, 'audio_title')} · {format_name}"
+            if output != "original" and is_audio_output(output)
+            else tr(lang, "audio_title")
         )
-        if part
-    )
-    return screen(title or tr(lang, "quality"), body, rows)
+    return tr(lang, "file")

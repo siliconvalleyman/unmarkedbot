@@ -34,15 +34,14 @@ from unmarked.config import Config
 from unmarked.errors import Code, Failure, configure_logging, log
 from unmarked.i18n import ADMIN, COMMANDS, LANGUAGES, tr
 from unmarked.interface import (
+    SECTIONS,
     Screen,
-    action,
     download_error,
     home,
     languages,
-    navigation,
     progress,
     screen,
-    settings,
+    section,
 )
 from unmarked.metrics import Metrics
 from unmarked.queue import Queue
@@ -108,41 +107,8 @@ async def start(message: Message, lang: str, state: FSMContext, config: Config):
     await home(lang).send(message)
 
 
-SECTIONS = ("help", "terms", "privacy", "support", "language", "profile", "settings")
-
-
-def section(name: str, lang: str, config: Config) -> Screen:
-    if name == "home":
-        return home(lang)
-    if name == "settings":
-        return settings(lang)
-    if name == "language":
-        return languages(lang)
-    if name == "profile":
-        return screen(
-            tr(lang, "profile_title"),
-            tr(lang, "profile", size=config.upload_bytes // 1_000_000),
-            navigation(lang),
-        )
-    if name == "support":
-        contact = config.support_contact
-        body = tr(lang, "support", contact=contact) if contact else tr(lang, "no_support")
-        return screen(tr(lang, "support_title"), body, navigation(lang, "settings"))
-    rows = (
-        [[action(lang, "terms_title", "n:terms")], [action(lang, "privacy_title", "n:privacy")]]
-        if name == "help"
-        else []
-    )
-    return screen(
-        tr(lang, name + "_title"),
-        tr(lang, name, days=config.retention_days),
-        rows + navigation(lang, "home" if name == "help" else "help"),
-    )
-
-
 @router.message(Command(*SECTIONS))
 async def information(message: Message, command, lang: str, config: Config):
-    assert message.from_user
     view = section(command.command, lang, config)
     await view.send(message)
 
@@ -172,14 +138,17 @@ async def decline_legacy_checkout(query: PreCheckoutQuery):
 
 
 @router.callback_query(F.data.startswith("l:"))
-async def select_language(query: CallbackQuery, repo: Repository, bot: Bot):
+async def select_language(query: CallbackQuery, repo: Repository, bot: Bot, lang: str):
     code = (query.data or "")[2:]
     if code not in LANGUAGES:
         raise Failure(Code.EXPIRED)
+    if code == lang:
+        await query.answer()
+        return
     await repo.set_language(query.from_user.id, code)
     await query.answer(tr(code, "language_saved"))
     if isinstance(query.message, Message):
-        await show_on(query.message, bot, languages(code, changed=True))
+        await show_on(query.message, bot, languages(code))
 
 
 @router.message(Command("cancel"))
@@ -196,7 +165,7 @@ async def cancel(message: Message, bot: Bot, state: FSMContext, lang: str, repo:
             await status(bot, job.user_id, target, cancelled, fallback_caption=True)
             updated = True
     if not updated:
-        await (cancelled if jobs else screen(tr(lang, "cancel_none"), rows=navigation(lang))).send(message)
+        await (cancelled if jobs else screen(tr(lang, "cancel_none"))).send(message)
 
 
 async def publish(queue: Queue, job) -> None:

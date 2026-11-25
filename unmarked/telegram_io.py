@@ -10,7 +10,7 @@ from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.methods import EditMessageMedia, SendAudio, SendDocument, SendPhoto, SendVideo
+from aiogram.methods import SendAudio, SendDocument, SendPhoto, SendVideo
 from aiogram.methods.base import TelegramMethod, TelegramType
 from aiogram.types import InlineKeyboardMarkup, InputFile, Message
 
@@ -18,7 +18,7 @@ from unmarked.config import Config
 from unmarked.errors import Code, Failure
 from unmarked.interface import Screen
 
-FILE_NAME = re.compile(r"^(?:media-\d+\.(?:mp4|jpg|m4a|mp3|mka)|thumb-\d+\.jpg|poster\.jpg|progress)$")
+FILE_NAME = re.compile(r"^(?:media-\d+\.(?:mp4|jpg|m4a|mp3|mka)|thumb-\d+\.jpg|progress)$")
 MEDIA_METHODS = {SendAudio: "audio", SendDocument: "document", SendPhoto: "photo", SendVideo: "video"}
 STATUS_TIMEOUT = 0.8
 
@@ -37,12 +37,6 @@ class TelegramSession(AiohttpSession):
         if timeout is None and (field := MEDIA_METHODS.get(type(method))):
             if isinstance(getattr(method, field), InputFile):
                 timeout = self.upload_timeout
-        if (
-            timeout is None
-            and isinstance(method, EditMessageMedia)
-            and isinstance(method.media.media, InputFile)
-        ):
-            timeout = self.upload_timeout
         return await super().make_request(bot, method, timeout)
 
 

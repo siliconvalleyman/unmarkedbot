@@ -55,6 +55,7 @@ def test_long_form_selection_reuses_the_inspection(monkeypatch, tmp_path):
                 "id": "aqz-KE-bpKQ",
                 "title": "Fixture",
                 "duration": 20,
+                "thumbnail": "https://cdn.example/preview.jpg",
                 "availability": "public",
                 "extractor": "youtube",
                 "formats": [
@@ -78,6 +79,9 @@ def test_long_form_selection_reuses_the_inspection(monkeypatch, tmp_path):
 
     monkeypatch.setattr(media_child, "youtube_dl", Extractor)
     monkeypatch.setattr(media_child, "download", download)
+    monkeypatch.setattr(
+        media_child, "fetch", lambda *args, **kwargs: pytest.fail("inspection fetched a preview")
+    )
     request = {
         "url": "https://youtu.be/aqz-KE-bpKQ",
         "output": "inspect",
@@ -90,6 +94,37 @@ def test_long_form_selection_reuses_the_inspection(monkeypatch, tmp_path):
     )
     assert Extractor.calls == 1
     assert selected["media_id"] == inspected["media_id"]
+    assert "poster" not in inspected
+
+
+def test_direct_transfer_reports_measured_speed_without_a_content_length(monkeypatch, tmp_path):
+    from unmarked import media_child
+    from unmarked.progress import TransferProgress
+
+    class Response:
+        url = "https://cdn.example/media.mp4"
+        status_code = 200
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def iter_content(self, _):
+            yield b"a" * 1000
+            yield b"b" * 5000
+
+    clock = iter((0.0, 0.5, 2.0))
+    monkeypatch.setattr(media_child.time, "monotonic", lambda: next(clock))
+    session = SimpleNamespace(get=lambda *args, **kwargs: Response())
+    progress = tmp_path / "progress"
+    media_child.fetch(session, Response.url, tmp_path / "media", 100_000, progress=progress)
+    assert TransferProgress.decode(progress.read_bytes()) == TransferProgress(bytes_per_second=3000)
+    assert TransferProgress.decode(b"21") == TransferProgress(percent=21)
+    assert TransferProgress.decode(b"-1").preparing
+    assert not progress.with_suffix(".tmp").exists()
 
 
 async def test_polling_preserves_chat_order_and_retries_only_unfinished_updates():

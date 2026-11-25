@@ -63,7 +63,6 @@ def panel() -> Screen:
         ("broadcast",),
     )
     rows = [[admin_button(name, name) for name in row] for row in sections]
-    rows.append([button(tr("ru", "main_menu"), "a:exit")])
     return screen(admin_text("title"), rows=rows)
 
 
