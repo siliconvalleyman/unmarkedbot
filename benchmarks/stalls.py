@@ -43,7 +43,7 @@ class SlowFixtures(Fixtures):
         return await super().processor(request)
 
     async def telegram(self, bot, method, timeout=None):
-        if self.slow_status and isinstance(method, EditMessageText) and method.text == tr("en", "uploading"):
+        if self.slow_status and isinstance(method, EditMessageText) and tr("ru", "uploading") in method.text:
             self.delayed_edits.add(method.chat_id)
             await asyncio.sleep(1.25)
         if isinstance(method, SendPhoto) and isinstance(method.photo, str):

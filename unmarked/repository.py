@@ -217,7 +217,14 @@ class Repository:
         return lang or "ru", bool(premium), None
 
     async def submit(
-        self, user_id: int, link: Link, status_message: int | None, output: str | None = None
+        self,
+        user_id: int,
+        link: Link,
+        status_message: int | None,
+        output: str | None = None,
+        *,
+        job_id: str | None = None,
+        presentation: dict[str, str | bool] | None = None,
     ) -> Job:
         async with self.sessions.begin() as db:
             user, _, premium, maintenance, enabled, configured_daily = (
@@ -258,7 +265,7 @@ class Repository:
                 user.credits -= 1
             queued = now()
             job = Job(
-                id=uuid4().hex,
+                id=job_id or uuid4().hex,
                 user_id=user_id,
                 url=link.url,
                 platform=link.platform,
@@ -267,6 +274,7 @@ class Repository:
                 premium=premium,
                 limit=self.config.file_bytes(premium),
                 status_message=status_message,
+                metadata_json=presentation,
                 reserved_day=day,
                 reserved_credit=credit,
                 queued_at=queued,
@@ -282,7 +290,9 @@ class Repository:
                 raise Failure(Code.EXPIRED)
             return job
 
-    async def choose(self, job_id: str, user_id: int, output: str, message_id: int) -> Job:
+    async def choose(
+        self, job_id: str, user_id: int, output: str, message_id: int, *, caption: bool = False
+    ) -> Job:
         async with self.sessions.begin() as db:
             job = await db.get(Job, job_id, with_for_update=True)
             if not job or job.user_id != user_id or job.state != "waiting" or job.available_at <= now():
@@ -299,6 +309,7 @@ class Repository:
                 raise Failure(Code.SIZE)
             job.output = output
             job.status_message = message_id
+            job.metadata_json = {**(job.metadata_json or {}), "caption": caption}
             job.state = "queued"
             job.available_at = now()
             job.queued_at = job.available_at

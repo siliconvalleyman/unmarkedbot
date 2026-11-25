@@ -9,13 +9,13 @@ from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.methods import SendAudio, SendDocument, SendPhoto, SendVideo
+from aiogram.methods import EditMessageMedia, SendAudio, SendDocument, SendPhoto, SendVideo
 from aiogram.methods.base import TelegramMethod, TelegramType
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Message
+from aiogram.types import InlineKeyboardMarkup, InputFile, Message
 
 from unmarked.config import Config
 from unmarked.errors import Code, Failure
-from unmarked.i18n import tr
+from unmarked.interface import Screen
 
 FILE_NAME = re.compile(r"^(?:media-\d+\.(?:mp4|jpg|m4a|mp3)|thumb-\d+\.jpg|poster\.jpg|progress)$")
 MEDIA_METHODS = {SendAudio: "audio", SendDocument: "document", SendPhoto: "photo", SendVideo: "video"}
@@ -36,6 +36,12 @@ class TelegramSession(AiohttpSession):
         if timeout is None and (field := MEDIA_METHODS.get(type(method))):
             if isinstance(getattr(method, field), InputFile):
                 timeout = self.upload_timeout
+        if (
+            timeout is None
+            and isinstance(method, EditMessageMedia)
+            and isinstance(method.media.media, InputFile)
+        ):
+            timeout = self.upload_timeout
         return await super().make_request(bot, method, timeout)
 
 
@@ -48,34 +54,25 @@ def bot_for(config: Config) -> Bot:
     return Bot(config.bot_token, session=session)
 
 
-def keyboard(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def button(label: str, action: str) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text=label, callback_data=action)
-
-
-def formats_keyboard(job_id: str, lang: str, choices: list[dict]) -> InlineKeyboardMarkup:
-    descriptions = {"2160": "4K", "1440": "2K", "1080": "Full HD", "720": "HD"}
-    rows = []
-    for choice in choices:
-        key = choice["key"]
-        label = tr(lang, "audio", format=key.upper()) if key in ("mp3", "m4a") else key + "p"
-        if key in descriptions:
-            label += " · " + descriptions[key]
-        if choice.get("size"):
-            label += f" · ~{choice['size'] / 1_000_000:.1f} {tr(lang, 'mb')}"
-        rows.append([button(label, f"f:{job_id}:{key}")])
-    rows.append([button(tr(lang, "cancel"), f"c:{job_id}")])
-    return keyboard(rows)
-
-
-async def status(bot: Bot, chat: int, message_id: int | None, text: str, *, terminal: bool = False) -> None:
+async def status(
+    bot: Bot,
+    chat: int,
+    message_id: int | None,
+    view: Screen,
+    *,
+    terminal: bool = False,
+    caption: bool = False,
+    fallback_caption: bool = False,
+) -> None:
     if message_id:
         with contextlib.suppress(TelegramAPIError, TimeoutError):
             async with asyncio.timeout(bot.session.timeout if terminal else STATUS_TIMEOUT):
-                await bot.edit_message_text(text, chat_id=chat, message_id=message_id)
+                try:
+                    await view.edit(bot, chat, message_id, caption=caption)
+                except TelegramBadRequest as exc:
+                    if not (fallback_caption and "no text" in exc.message.lower()):
+                        raise
+                    await view.edit(bot, chat, message_id, caption=True)
 
 
 async def erase(bot: Bot, chat: int, message_id: int | None) -> None:
@@ -153,6 +150,7 @@ async def send_item(
     limit: int,
     *,
     markup: InlineKeyboardMarkup | None = None,
+    caption: str | None = None,
 ) -> tuple[Message, dict]:
     kind = item["kind"]
     value = SpoolInput(folder, item["path"], limit) if folder else item["id"]
@@ -166,14 +164,15 @@ async def send_item(
             height=item.get("height"),
             duration=item.get("duration"),
             thumbnail=SpoolInput(folder, thumb, 200_000) if folder and thumb else None,
+            caption=caption,
             reply_markup=markup,
         )
     elif kind == "photo":
-        message = await bot.send_photo(chat, value)
+        message = await bot.send_photo(chat, value, caption=caption)
     elif kind == "audio":
-        message = await bot.send_audio(chat, value)
+        message = await bot.send_audio(chat, value, caption=caption)
     elif kind == "document":
-        message = await bot.send_document(chat, value)
+        message = await bot.send_document(chat, value, caption=caption)
     else:
         raise Failure(Code.PROCESS)
     media = message.photo[-1] if message.photo else getattr(message, kind)

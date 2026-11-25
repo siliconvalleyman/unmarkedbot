@@ -14,6 +14,7 @@ from aiogram.exceptions import (
     TelegramForbiddenError,
     TelegramRetryAfter,
 )
+from aiogram.types import InputMediaPhoto, Message
 from aiohttp import ClientError, ClientSession, ClientTimeout
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
@@ -23,23 +24,24 @@ from unmarked.config import Config
 from unmarked.delivery_cache import DeliveryCache
 from unmarked.errors import RETRYABLE, Code, Failure, configure_logging, log
 from unmarked.i18n import tr
+from unmarked.interface import action, download_error, format_screen, keyboard, progress, retry_actions
 from unmarked.metrics import Metrics
 from unmarked.queue import Queue
 from unmarked.repository import Repository, digest, now
 from unmarked.telegram_io import (
     SpoolInput,
     bot_for,
-    button,
     erase,
-    formats_keyboard,
-    keyboard,
     remove_buttons,
     send_item,
     stale_file,
     status,
 )
+from unmarked.urls import Mode, normalize
 
 TRANSIENT = (RedisError, SQLAlchemyError, TelegramAPIError, ClientError, OSError, TimeoutError)
+PROGRESS_INTERVAL = 8
+PROGRESS_STEP = 15
 
 
 class ColdLaneFull(Exception):
@@ -112,9 +114,7 @@ class Worker:
                 await self.schedule(job, due.timestamp())
             else:
                 await self.repo.finish(job.id, owner, Code.CANCELLED)
-                await status(
-                    self.bot, job.user_id, job.status_message, tr(lang, Code.CANCELLED), terminal=True
-                )
+                await self.failure_status(job, lang, Code.CANCELLED)
             return
         except Failure as exc:
             code = exc.code
@@ -138,14 +138,61 @@ class Worker:
         if code in RETRYABLE and job.attempt < self.config.max_attempts and time_left > backoff:
             if due := await self.repo.retry(job.id, owner, backoff):
                 await self.schedule(job, due.timestamp())
-                await status(self.bot, job.user_id, job.status_message, tr(lang, "retry"))
+                await self.progress_status(job, lang, "retry")
                 return
             code = Code.CANCELLED
         await self.repo.finish(job.id, owner, code)
         if code != Code.CANCELLED:
             self.metrics.outcome(job.platform, False)
-        await remove_buttons(self.bot, job.user_id, job.menu_message)
-        await status(self.bot, job.user_id, job.status_message, tr(lang, code), terminal=True)
+        if job.menu_message and job.menu_message != job.status_message:
+            await remove_buttons(self.bot, job.user_id, job.menu_message)
+        await self.failure_status(job, lang, code)
+
+    async def progress_status(self, job, lang: str, phase: str, *, value: int | None = None):
+        await status(
+            self.bot,
+            job.user_id,
+            job.status_message,
+            progress(lang, job.id, phase, value=value),
+            caption=bool((job.metadata_json or {}).get("caption")),
+        )
+
+    async def failure_status(self, job, lang: str, code: Code):
+        retry = reformat = False
+        if job.status_message and job.url and code in RETRYABLE | {Code.SIZE, Code.FORMAT}:
+            with contextlib.suppress(RedisError, OSError, TimeoutError, Failure):
+                link = normalize(job.url, self.config.extra_hosts)
+                choices = (job.metadata_json or {}).get("choices", [])
+                has_alternative = any(choice["key"] != job.output for choice in choices)
+                requested = retry_actions(
+                    code,
+                    can_choose=link.mode == Mode.FORMATS and has_alternative,
+                    partial=bool(job.delivered),
+                )
+                if any(requested):
+                    async with asyncio.timeout(0.4):
+                        await self.queue.redis.set(
+                            f"unmarked:retry:{job.id}",
+                            json.dumps(
+                                {
+                                    "user": job.user_id,
+                                    "source": job.url,
+                                    "output": job.output,
+                                    "retry": requested[0],
+                                    "reformat": requested[1],
+                                }
+                            ),
+                            ex=self.config.menu_minutes * 60,
+                        )
+                    retry, reformat = requested
+        await status(
+            self.bot,
+            job.user_id,
+            job.status_message,
+            download_error(lang, code, job.id, retry=retry, reformat=reformat, limit=job.limit),
+            terminal=True,
+            caption=bool((job.metadata_json or {}).get("caption")),
+        )
 
     async def schedule(self, job, due: float) -> None:
         with contextlib.suppress(RedisError, OSError, TimeoutError):
@@ -183,12 +230,14 @@ class Worker:
         )
         hit = await self.cache.hot(job)
         delay = 0.04
+        manual_retry = bool((job.metadata_json or {}).get("manual_retry"))
         while True:
             if hit and await self.deliver_cached(job, owner, lang, *hit):
                 return
-            negative = await self.cache.document(key + ":failure")
-            if negative and negative.get("error") in (Code.NETWORK, Code.TIMEOUT):
-                raise Failure(Code(negative["error"]))
+            if not manual_retry:
+                negative = await self.cache.document(key + ":failure")
+                if negative and negative.get("error") in (Code.NETWORK, Code.TIMEOUT):
+                    raise Failure(Code(negative["error"]))
             if pending := self.inflight.get(key):
                 self.metrics.count("coalesced")
                 with contextlib.suppress(TimeoutError):
@@ -235,9 +284,7 @@ class Worker:
                     downloading = (
                         None
                         if job.output == "inspect"
-                        else asyncio.create_task(
-                            status(self.bot, job.user_id, job.status_message, tr(lang, "downloading"))
-                        )
+                        else asyncio.create_task(self.progress_status(job, lang, "downloading"))
                     )
                     try:
                         result = await self.request(endpoint, folder, job, lang)
@@ -289,10 +336,10 @@ class Worker:
         started = perf_counter()
         request = asyncio.create_task(fetch())
         try:
-            previous = -15
+            previous = -PROGRESS_STEP
             preparing = False
             while True:
-                done, _ = await asyncio.wait([request], timeout=8)
+                done, _ = await asyncio.wait([request], timeout=PROGRESS_INTERVAL)
                 if done:
                     result = request.result()
                     for stage, seconds in result.get("timings", {}).items():
@@ -313,12 +360,10 @@ class Worker:
                 except (OSError, ValueError, Failure):
                     continue
                 if value == -1 and not preparing:
-                    await status(self.bot, job.user_id, job.status_message, tr(lang, "preparing"))
+                    await self.progress_status(job, lang, "preparing")
                     preparing = True
-                elif value >= 0 and (preparing or value >= previous + 15):
-                    await status(
-                        self.bot, job.user_id, job.status_message, f"{tr(lang, 'downloading')} {value}%"
-                    )
+                elif value >= 0 and (preparing or value >= previous + PROGRESS_STEP):
+                    await self.progress_status(job, lang, "downloading", value=value)
                     previous = value
                     preparing = False
         finally:
@@ -329,61 +374,52 @@ class Worker:
                     await request
 
     async def show_menu(self, job, owner, lang, folder, result):
-        duration = int(result["duration"])
-        minutes, seconds = divmod(duration, 60)
-        title = result.get("title") or tr(lang, "choose")
-        text = f"{title}\n{minutes}:{seconds:02d}\n\n{tr(lang, 'choose')}"
+        excluded = (job.metadata_json or {}).get("exclude_format")
+        choices = [choice for choice in result["choices"] if choice["key"] != excluded]
+        if not choices:
+            raise Failure(Code.SIZE if excluded else Code.FORMAT)
+        view = format_screen(lang, job.id, result.get("title") or "", int(result["duration"]), choices)
         poster = result.get("poster_id")
         if folder and result.get("poster"):
             poster = SpoolInput(folder, result["poster"], 2_000_000)
-        if poster:
-            try:
-                message = await self.bot.send_photo(job.user_id, poster, caption=text)
-            except TelegramBadRequest:
-                message = await self.bot.send_message(job.user_id, text)
-        else:
-            message = await self.bot.send_message(job.user_id, text)
+        message_id = job.status_message
+        if message_id is None:
+            message = await self.bot.send_message(job.user_id, view.text, parse_mode="HTML")
+            message_id = message.message_id
+        await self.repo.wait_for_selection(
+            job.id,
+            owner,
+            {"choices": choices},
+            message_id,
+            verified_media=result.get("media_id") if folder else None,
+        )
         try:
-            await self.repo.wait_for_selection(
-                job.id,
-                owner,
-                {"choices": result["choices"]},
-                message.message_id,
-                verified_media=result.get("media_id") if folder else None,
+            if poster:
+                try:
+                    edited = await self.bot.edit_message_media(
+                        InputMediaPhoto(media=poster, caption=view.text, parse_mode="HTML"),
+                        chat_id=job.user_id,
+                        message_id=message_id,
+                        reply_markup=view.markup,
+                        request_timeout=self.config.telegram_control_timeout,
+                    )
+                    if isinstance(edited, Message) and edited.photo:
+                        return edited.photo[-1].file_id
+                    return poster if isinstance(poster, str) else None
+                except TelegramBadRequest:
+                    pass
+            await view.edit(
+                self.bot, job.user_id, message_id, caption=bool((job.metadata_json or {}).get("caption"))
             )
-        except BaseException:
-            await erase(self.bot, job.user_id, message.message_id)
-            raise
-        for retry in range(2):
-            try:
-                await self.bot.edit_message_reply_markup(
-                    chat_id=job.user_id,
-                    message_id=message.message_id,
-                    reply_markup=formats_keyboard(job.id, lang, result["choices"]),
-                )
-                await erase(self.bot, job.user_id, job.status_message)
-                return message.photo[-1].file_id if message.photo else None
-            except TelegramBadRequest as exc:
-                if "message is not modified" in exc.message.lower():
-                    await erase(self.bot, job.user_id, job.status_message)
-                    return message.photo[-1].file_id if message.photo else None
-                break
-            except TelegramRetryAfter as exc:
-                if retry or exc.retry_after > 2:
-                    break
-                await asyncio.sleep(exc.retry_after)
-            except TelegramAPIError:
-                if retry == 0:
-                    await asyncio.sleep(1)
-        log.warning("format_menu_markup_failed")
-        await self.repo.cancel(job.user_id, job.id)
-        await erase(self.bot, job.user_id, message.message_id)
-        await status(self.bot, job.user_id, job.status_message, tr(lang, Code.UPLOAD), terminal=True)
+        except (TelegramAPIError, TimeoutError):
+            log.warning("format_menu_edit_failed")
+            await self.repo.cancel(job.user_id, job.id)
+            await self.failure_status(job, lang, Code.UPLOAD)
         return None
 
     async def deliver(self, job, owner, items, folder, lang):
         if folder is not None:
-            await status(self.bot, job.user_id, job.status_message, tr(lang, "uploading"))
+            await self.progress_status(job, lang, "uploading")
         if len(job.delivered) > len(items):
             raise Failure(Code.UNAVAILABLE)
         for index, item in enumerate(items):
@@ -407,10 +443,13 @@ class Worker:
                             json.dumps({"user": job.user_id, "source": job.url}),
                             ex=self.config.cache_days * 86400,
                         )
-                    markup = keyboard([[button(tr(lang, "convert"), f"m:{job.id}")]])
+                    markup = keyboard([[action(lang, "convert", f"m:{job.id}")]])
             started = perf_counter()
             try:
-                _, file_id = await send_item(self.bot, job.user_id, item, folder, job.limit, markup=markup)
+                caption = tr(lang, "done") if index == len(items) - 1 else None
+                _, file_id = await send_item(
+                    self.bot, job.user_id, item, folder, job.limit, markup=markup, caption=caption
+                )
             finally:
                 self.metrics.observe("upload", perf_counter() - started)
             job.delivered = [*job.delivered, file_id]
@@ -475,7 +514,14 @@ class Worker:
                                 await self.cache.put("unmarked:metrics:processor", await response.json(), 45)
                 if ticks % 15 == 0:
                     for job in await self.repo.housekeeping():
-                        await remove_buttons(self.bot, job.user_id, job.menu_message)
+                        lang = await self.repo.language(job.user_id)
+                        await status(
+                            self.bot,
+                            job.user_id,
+                            job.menu_message,
+                            download_error(lang, Code.EXPIRED),
+                            fallback_caption=True,
+                        )
                 ticks += 1
             except TRANSIENT as exc:
                 log.warning("dispatch_dependency_%s", type(exc).__name__)
@@ -500,7 +546,12 @@ class Worker:
                 await asyncio.gather(
                     *(
                         status(
-                            self.bot, job.user_id, job.status_message, tr(lang, Code.TIMEOUT), terminal=True
+                            self.bot,
+                            job.user_id,
+                            job.status_message,
+                            download_error(lang, Code.TIMEOUT),
+                            terminal=True,
+                            fallback_caption=True,
                         )
                         for job, lang in expired
                     )

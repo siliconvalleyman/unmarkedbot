@@ -8,19 +8,9 @@ from time import time
 
 from redis.exceptions import RedisError
 
+from unmarked.i18n import METRIC_LABELS, admin_text
+
 BOUNDS = (10, 25, 50, 100, 200, 300, 500, 750, 1000, 2000, 5000, 10000, 30000, 60000, 300000)
-STAGES = {
-    "ack": "Link acknowledgement",
-    "queue": "Queue wait",
-    "processor_wait": "Processor slot wait",
-    "processor_rpc": "Processor request",
-    "metadata": "Metadata extraction",
-    "download": "Media download",
-    "processing": "Media processing",
-    "upload": "Telegram delivery",
-    "upload_wait": "Telegram pacing wait",
-    "total": "Total delivery",
-}
 
 
 def metrics_key(hour: int) -> str:
@@ -36,7 +26,7 @@ class Metrics:
         self.pending[f"count:{label}"] += 1
 
     def observe(self, stage: str, seconds: float) -> None:
-        if stage in STAGES and math.isfinite(seconds):
+        if stage in METRIC_LABELS and math.isfinite(seconds):
             bucket = bisect_left(BOUNDS, max(0, seconds) * 1000)
             self.pending[f"time:{stage}:{bucket}"] += 1
 
@@ -74,8 +64,8 @@ async def performance_summary(redis) -> str:
         merged.update({str(key): int(value) for key, value in values.items()})
     if not merged:
         return ""
-    lines = ["Performance · current and previous hour", "Approximate P50 / P95 / P99 (ms)"]
-    for stage, label in STAGES.items():
+    lines = [admin_text("perf_header"), admin_text("perf_units")]
+    for stage, label in METRIC_LABELS.items():
         counts = [merged[f"time:{stage}:{index}"] for index in range(len(BOUNDS) + 1)]
         count = sum(counts)
         if not count:
@@ -90,12 +80,16 @@ async def performance_summary(redis) -> str:
         lines.append(f"{label}  {' / '.join(levels)} · {count}")
     hit, miss = merged["cache:hit"], merged["cache:miss"]
     if hit + miss:
-        lines.append(f"File-ID cache  {hit} / {hit + miss} · {hit / (hit + miss):.1%}")
+        lines.append(admin_text("perf_cache", hit=hit, total=hit + miss, ratio=hit / (hit + miss)))
     if merged["count:cold_deferred"]:
-        lines.append(f"Cold lane deferrals  {merged['count:cold_deferred']}")
+        lines.append(admin_text("perf_deferred", count=merged["count:cold_deferred"]))
     if merged["count:coalesced"]:
-        lines.append(f"Shared download waits  {merged['count:coalesced']}")
+        lines.append(admin_text("perf_coalesced", count=merged["count:coalesced"]))
     for name in sorted({field.split(":")[1] for field in merged if field.startswith("platform:")}):
         ok, failed = merged[f"platform:{name}:ok"], merged[f"platform:{name}:failed"]
-        lines.append(f"{name} failures  {failed} / {ok + failed} · {failed / (ok + failed):.1%}")
+        lines.append(
+            admin_text(
+                "perf_failures", platform=name, failed=failed, total=ok + failed, ratio=failed / (ok + failed)
+            )
+        )
     return "\n".join(lines)

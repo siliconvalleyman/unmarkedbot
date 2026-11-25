@@ -6,6 +6,7 @@ import signal
 from collections.abc import Awaitable, Callable
 from time import perf_counter
 from typing import Any
+from uuid import uuid4
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
@@ -32,13 +33,24 @@ from sqlalchemy.exc import SQLAlchemyError
 from unmarked.admin import router as admin_router
 from unmarked.config import Config
 from unmarked.errors import Code, Failure, configure_logging, log
-from unmarked.i18n import ADMIN, COMMANDS, LANGUAGES, language, tr
+from unmarked.i18n import ADMIN, COMMANDS, LANGUAGES, tr
+from unmarked.interface import (
+    Screen,
+    action,
+    download_error,
+    home,
+    languages,
+    navigation,
+    progress,
+    screen,
+    settings,
+)
 from unmarked.metrics import Metrics
 from unmarked.payments import Payments
 from unmarked.queue import Queue
 from unmarked.repository import Repository
-from unmarked.telegram_io import bot_for, button, erase, keyboard, remove_buttons, status
-from unmarked.urls import Link, find_links, normalize
+from unmarked.telegram_io import bot_for, erase, status
+from unmarked.urls import Link, Mode, find_links, normalize
 
 ID = re.compile(r"^[0-9a-f]{32}$")
 REFERRAL = re.compile(r"^/start(?:@[A-Za-z0-9_]+)?\s+r_([1-9]\d{0,18})$")
@@ -72,7 +84,7 @@ class Accounts(BaseMiddleware):
             return None
         checkout = update.pre_checkout_query if isinstance(update, Update) else None
         critical = bool(message and (message.successful_payment or message.refunded_payment))
-        lang = language(user.language_code)
+        lang = "ru"
         data["lang"] = lang
         data["arrived_at"] = perf_counter()
         try:
@@ -91,7 +103,7 @@ class Accounts(BaseMiddleware):
             await checkout.answer(ok=False, error_message=tr(lang, "payment_error"))
         elif message:
             with contextlib.suppress(TelegramAPIError):
-                await message.answer(tr(lang, code))
+                await download_error(lang, code).send(message)
         elif callback:
             with contextlib.suppress(TelegramAPIError):
                 await callback.answer(tr(lang, code)[:195], show_alert=True)
@@ -99,56 +111,117 @@ class Accounts(BaseMiddleware):
 
 
 @router.message(CommandStart())
-async def start(message: Message, lang: str):
-    await message.answer(tr(lang, "start"))
+async def start(message: Message, lang: str, state: FSMContext, config: Config):
+    if message.chat.id in config.admins:
+        await state.clear()
+    await home(lang).send(message)
 
 
-@router.message(Command("help", "terms", "privacy", "support", "paysupport", "language"))
-async def information(message: Message, command, lang: str, config: Config):
-    name = command.command
+SECTIONS = (
+    "help",
+    "terms",
+    "privacy",
+    "support",
+    "paysupport",
+    "language",
+    "profile",
+    "referral",
+    "premium",
+    "settings",
+)
+
+
+async def section(
+    name: str, user_id: int, lang: str, config: Config, repo: Repository, payments: Payments, bot: Bot
+) -> Screen:
+    if name == "home":
+        return home(lang)
+    if name == "settings":
+        return settings(lang)
     if name == "language":
-        menu = keyboard([[button(label, f"l:{key}")] for key, label in LANGUAGES.items()])
-        await message.answer(tr(lang, name), reply_markup=menu)
-    elif name in ("support", "paysupport"):
-        key = "pay_support" if name == "paysupport" else "support"
-        contact = config.support_contact
-        await message.answer(tr(lang, key, contact=contact) if contact else tr(lang, "no_support"))
-    else:
-        await message.answer(tr(lang, name, days=config.retention_days))
-
-
-@router.message(Command("profile"))
-async def profile(message: Message, lang: str, repo: Repository):
-    assert message.from_user
-    premium, used, limit, credits = await repo.profile(message.from_user.id)
-    tier = (
-        "FREE" if not premium else "PREMIUM · " + tr(lang, "until", date=premium.strftime("%Y-%m-%d %H:%M"))
-    )
-    await message.answer(tr(lang, "profile", tier=tier, used=used, limit=limit, credits=credits))
-
-
-@router.message(Command("referral"))
-async def referral(message: Message, lang: str, repo: Repository, config: Config, bot: Bot):
-    assert message.from_user
-    total, paid = await repo.referral_stats(message.from_user.id)
-    me = await bot.me()
-    await message.answer(
-        tr(
+        return languages(lang)
+    if name == "profile":
+        until, used, limit, credits = await repo.profile(user_id)
+        tier = (
+            tr(lang, "free_tier")
+            if not until
+            else "Premium · " + tr(lang, "until", date=f"{until:%d.%m.%Y %H:%M}")
+        )
+        return screen(
+            tr(lang, "profile_title"),
+            tr(lang, name, tier=tier, used=used, limit=limit, credits=credits),
+            [[action(lang, "premium_title", "n:premium")], *navigation(lang)],
+        )
+    if name == "referral":
+        total, paid = await repo.referral_stats(user_id)
+        me = await bot.me()
+        body = tr(
             lang,
-            "referral",
-            link=f"https://t.me/{me.username}?start=r_{message.from_user.id}",
+            name,
+            link=f"https://t.me/{me.username}?start=r_{user_id}",
             total=total,
             paid=paid,
             reward=config.referral_credits,
             minimum=config.referral_downloads,
         )
+        return screen(tr(lang, "referral_title"), body, navigation(lang, "settings"))
+    if name == "premium":
+        return await premium_screen(lang, user_id, repo, config, payments)
+    if name in ("support", "paysupport"):
+        contact = config.support_contact
+        key = "pay_support" if name == "paysupport" else "support"
+        body = tr(lang, key, contact=contact) if contact else tr(lang, "no_support")
+        rows = [[action(lang, "paysupport_title", "n:paysupport")]] if name == "support" else []
+        return screen(
+            tr(lang, name + "_title"),
+            body,
+            rows + navigation(lang, "settings" if name == "support" else "support"),
+        )
+    rows = (
+        [[action(lang, "terms_title", "n:terms")], [action(lang, "privacy_title", "n:privacy")]]
+        if name == "help"
+        else []
+    )
+    return screen(
+        tr(lang, name + "_title"),
+        tr(lang, name, days=config.retention_days),
+        rows + navigation(lang, "home" if name == "help" else "help"),
     )
 
 
-@router.message(Command("premium"))
-async def premium(message: Message, lang: str, repo: Repository, config: Config, payments: Payments):
+@router.message(Command(*SECTIONS))
+async def information(
+    message: Message, command, lang: str, config: Config, repo: Repository, payments: Payments, bot: Bot
+):
     assert message.from_user
-    user_id = message.from_user.id
+    view = await section(command.command, message.from_user.id, lang, config, repo, payments, bot)
+    await view.send(message)
+
+
+async def show_on(message: Message, bot: Bot, view: Screen) -> None:
+    if message.photo:
+        await view.send(message)
+        await erase(bot, message.chat.id, message.message_id)
+    else:
+        await view.edit(bot, message.chat.id, message.message_id)
+
+
+@router.callback_query(F.data.startswith("n:"))
+async def navigate(
+    query: CallbackQuery, lang: str, config: Config, repo: Repository, payments: Payments, bot: Bot
+):
+    assert isinstance(query.message, Message)
+    name = (query.data or "")[2:]
+    if name not in (*SECTIONS, "home"):
+        raise Failure(Code.EXPIRED)
+    view = await section(name, query.from_user.id, lang, config, repo, payments, bot)
+    await query.answer()
+    await show_on(query.message, bot, view)
+
+
+async def premium_screen(
+    lang: str, user_id: int, repo: Repository, config: Config, payments: Payments
+) -> Screen:
     plans = await payments.subscriptions(user_id)
     tier, *_ = await repo.profile(user_id)
     caption = tr(
@@ -159,45 +232,75 @@ async def premium(message: Message, lang: str, repo: Repository, config: Config,
         size=config.file_bytes(True) // 1_000_000,
     )
     if tier:
-        caption += "\n\n" + tr(lang, "until", date=tier.strftime("%Y-%m-%d %H:%M"))
-    rows = [[button(tr(lang, "history"), "p:history")]]
+        caption += "\n\n" + tr(lang, "until", date=tier.strftime("%d.%m.%Y %H:%M"))
+    rows = [[action(lang, "history", "p:history")]]
     if not plans:
-        rows.insert(0, [button(tr(lang, "buy"), "p:buy")])
+        rows.insert(0, [action(lang, "buy", "p:buy")])
     for plan in plans[:5]:
         mode = "off" if plan.auto_renew else "on"
-        rows.insert(0, [button(tr(lang, "renew_" + mode), f"p:{mode}:{plan.invoice_id}")])
-    await message.answer(caption, reply_markup=keyboard(rows))
+        rows.insert(0, [action(lang, "renew_" + mode, f"p:{mode}:{plan.invoice_id}")])
+    return screen(tr(lang, "premium_title"), caption, rows + navigation(lang))
 
 
 @router.callback_query(F.data.startswith("p:"))
-async def premium_action(query: CallbackQuery, lang: str, payments: Payments, queue: Queue):
+async def premium_action(
+    query: CallbackQuery,
+    lang: str,
+    payments: Payments,
+    queue: Queue,
+    repo: Repository,
+    config: Config,
+    bot: Bot,
+):
     assert isinstance(query.message, Message)
     user = query.from_user.id
-    action = (query.data or "")[2:]
+    selection = (query.data or "")[2:]
     await queue.rate(f"payment:{user}", 8)
-    if action == "buy":
+    if selection == "buy":
         url = await payments.invoice(user, lang)
         await query.answer()
-        await query.message.answer(
+        view = screen(
             tr(lang, "buy"),
-            reply_markup=keyboard([[InlineKeyboardButton(text=tr(lang, "buy"), url=url)]]),
+            tr(lang, "invoice_ready"),
+            [[InlineKeyboardButton(text=tr(lang, "open_invoice"), url=url)], *navigation(lang, "premium")],
         )
-    elif action == "history":
+    elif selection == "history" or selection.startswith("history:"):
         history = await payments.history(user)
+        page_text = selection.partition(":")[2]
+        if page_text and page_text not in ("0", "1", "2", "3"):
+            raise Failure(Code.EXPIRED)
+        page = int(page_text or "0")
+        if page and page * 5 >= len(history):
+            raise Failure(Code.EXPIRED)
         await query.answer()
         caption = "\n\n".join(
-            f"{item.created_at:%Y-%m-%d} · {item.amount} ⭐ · "
-            f"{tr(lang, 'refunded' if item.refunded_at else 'paid')}\n{item.charge_id}"
-            for item in history
+            tr(
+                lang,
+                "payment_row",
+                date=f"{item.created_at:%d.%m.%Y}",
+                amount=item.amount,
+                state=tr(lang, "refunded" if item.refunded_at else "paid"),
+                charge=item.charge_id,
+            )
+            for item in history[page * 5 : (page + 1) * 5]
         )
-        await query.message.answer(caption or tr(lang, "no_payments"))
-    elif action.startswith(("on:", "off:")):
-        mode, invoice_id = action.split(":")
+        pages = []
+        if page:
+            pages.append(action(lang, "previous_page", f"p:history:{page - 1}"))
+        if (page + 1) * 5 < len(history):
+            pages.append(action(lang, "next_page", f"p:history:{page + 1}"))
+        rows = ([pages] if pages else []) + navigation(lang, "premium")
+        view = screen(tr(lang, "history"), caption or tr(lang, "no_payments"), rows)
+    elif selection.startswith(("on:", "off:")):
+        mode, _, invoice_id = selection.partition(":")
         if not ID.fullmatch(invoice_id):
             raise Failure(Code.EXPIRED)
         await payments.renew(user, invoice_id, mode == "on")
         await query.answer(tr(lang, "renew_changed"))
-        await query.message.edit_reply_markup()
+        view = await premium_screen(lang, user, repo, config, payments)
+    else:
+        raise Failure(Code.EXPIRED)
+    await show_on(query.message, bot, view)
 
 
 @router.pre_checkout_query()
@@ -236,14 +339,14 @@ async def refunded_payment(message: Message, payments: Payments):
 
 
 @router.callback_query(F.data.startswith("l:"))
-async def select_language(query: CallbackQuery, repo: Repository):
+async def select_language(query: CallbackQuery, repo: Repository, bot: Bot):
     code = (query.data or "")[2:]
     if code not in LANGUAGES:
         raise Failure(Code.EXPIRED)
     await repo.set_language(query.from_user.id, code)
     await query.answer(tr(code, "language_saved"))
     if isinstance(query.message, Message):
-        await query.message.edit_text(tr(code, "language_saved"))
+        await show_on(query.message, bot, languages(code, changed=True))
 
 
 @router.message(Command("cancel"))
@@ -251,10 +354,16 @@ async def cancel(message: Message, bot: Bot, state: FSMContext, lang: str, repo:
     assert message.from_user
     await state.clear()
     jobs = await repo.cancel(message.from_user.id)
+    cancelled = download_error(lang, Code.CANCELLED)
+    updated = False
     for job in jobs:
-        await remove_buttons(bot, job.user_id, job.menu_message)
-        await status(bot, job.user_id, job.status_message, tr(lang, Code.CANCELLED))
-    await message.answer(tr(lang, Code.CANCELLED if jobs else "cancel_none"))
+        if job.state == "cancelled" and (target := job.status_message or job.menu_message):
+            if job.output == "inspect" and job.menu_message:
+                target = job.menu_message
+            await status(bot, job.user_id, target, cancelled, fallback_caption=True)
+            updated = True
+    if not updated:
+        await (cancelled if jobs else screen(tr(lang, "cancel_none"), rows=navigation(lang))).send(message)
 
 
 async def publish(queue: Queue, job) -> None:
@@ -275,6 +384,8 @@ async def submit(
     *,
     metrics: Metrics | None = None,
     arrived_at: float | None = None,
+    replace: bool = False,
+    exclude_format: str | None = None,
 ):
     link = normalize(source, config.extra_hosts) if isinstance(source, str) else source
     async with queue.admission(
@@ -282,24 +393,57 @@ async def submit(
         platform=link.platform,
         platform_limit=config.platform_per_minute,
     ):
-        progress = await message.answer(tr(lang, "processing"))
+        job_id = uuid4().hex
+        view = progress(lang, job_id, "processing")
+        status_message = message if replace else await view.send(message)
+        presentation: dict[str, str | bool] = {}
+        if replace:
+            presentation["caption"] = bool(message.photo)
+            presentation["manual_retry"] = True
+        if exclude_format:
+            presentation["exclude_format"] = exclude_format
         if metrics is not None and arrived_at is not None:
             metrics.observe("ack", perf_counter() - arrived_at)
         try:
-            job = await repo.submit(message.chat.id, link, progress.message_id, output)
+            job = await repo.submit(
+                message.chat.id,
+                link,
+                status_message.message_id,
+                output,
+                job_id=job_id,
+                presentation=presentation or None,
+            )
         except Failure as exc:
-            await progress.edit_text(tr(lang, exc.code))
-            return
-        except (SQLAlchemyError, RedisError, OSError, TimeoutError):
-            if progress.bot:
+            if replace:
+                raise
+            if message.bot:
                 await status(
-                    progress.bot, message.chat.id, progress.message_id, tr(lang, Code.SERVICE), terminal=True
+                    message.bot,
+                    message.chat.id,
+                    status_message.message_id,
+                    download_error(lang, exc.code),
+                    terminal=True,
                 )
             return
+        except (SQLAlchemyError, RedisError, OSError, TimeoutError):
+            if replace:
+                raise
+            if message.bot:
+                await status(
+                    message.bot,
+                    message.chat.id,
+                    status_message.message_id,
+                    download_error(lang, Code.SERVICE),
+                    terminal=True,
+                )
+            return
+        if replace and message.bot:
+            await status(message.bot, message.chat.id, message.message_id, view, caption=bool(message.photo))
         await publish(queue, job)
+        return job
 
 
-@router.callback_query(F.data.startswith(("f:", "c:", "m:")))
+@router.callback_query(F.data.startswith(("f:", "c:", "m:", "r:", "q:", "h:")))
 async def media_action(
     query: CallbackQuery, lang: str, config: Config, repo: Repository, queue: Queue, bot: Bot
 ):
@@ -309,13 +453,26 @@ async def media_action(
     token, _, output = tail.partition(":")
     if not ID.fullmatch(token):
         raise Failure(Code.EXPIRED)
-    if kind == "c":
+    if kind in ("c", "h"):
+        old = await repo.job(token, user_id)
+        if message.message_id not in (old.status_message, old.menu_message):
+            raise Failure(Code.EXPIRED)
+        if kind == "h" and old.state != "waiting":
+            raise Failure(Code.EXPIRED)
         jobs = await repo.cancel(user_id, token)
         if not jobs:
             raise Failure(Code.EXPIRED)
         await query.answer(tr(lang, Code.CANCELLED))
-        if jobs[0].menu_message == message.message_id:
-            await erase(bot, user_id, message.message_id)
+        if kind == "h":
+            await show_on(message, bot, home(lang))
+        elif jobs[0].state != "running":
+            await status(
+                bot,
+                user_id,
+                message.message_id,
+                download_error(lang, Code.CANCELLED),
+                caption=bool(message.photo),
+            )
         return
     await queue.rate(f"user:{user_id}", config.user_per_minute)
     if kind == "f":
@@ -323,15 +480,16 @@ async def media_action(
         if old.menu_message != message.message_id:
             raise Failure(Code.EXPIRED)
         async with queue.admission(config.max_queued_jobs):
-            progress = await message.answer(tr(lang, "downloading"))
-            try:
-                job = await repo.choose(token, user_id, output, progress.message_id)
-            except BaseException:
-                await erase(bot, user_id, progress.message_id)
-                raise
+            job = await repo.choose(token, user_id, output, message.message_id, caption=bool(message.photo))
+            await query.answer()
+            await status(
+                bot,
+                user_id,
+                message.message_id,
+                progress(lang, token, "processing"),
+                caption=bool(message.photo),
+            )
             await publish(queue, job)
-        await query.answer()
-        await remove_buttons(bot, user_id, message.message_id)
     elif kind == "m":
         raw = await queue.redis.get(f"unmarked:convert:{token}")
         grant = json.loads(raw) if raw else {}
@@ -341,7 +499,40 @@ async def media_action(
         try:
             await submit(message, grant["source"], lang, config, repo, queue, output="mp3")
         except Failure as exc:
-            await message.answer(tr(lang, exc.code))
+            await download_error(lang, exc.code).send(message)
+    else:
+        key = f"unmarked:retry:{token}"
+        old = await repo.job(token, user_id)
+        raw = await queue.redis.get(key)
+        grant = json.loads(raw) if raw else {}
+        if (
+            old.state not in ("failed", "cancelled")
+            or old.status_message != message.message_id
+            or grant.get("user") != user_id
+        ):
+            raise Failure(Code.EXPIRED)
+        link = normalize(grant["source"], config.extra_hosts)
+        if (
+            kind == "q"
+            and (link.mode != Mode.FORMATS or not grant.get("reformat"))
+            or kind == "r"
+            and not grant.get("retry")
+        ):
+            raise Failure(Code.EXPIRED)
+        output = "inspect" if kind == "q" else grant["output"]
+        await submit(
+            message,
+            link,
+            lang,
+            config,
+            repo,
+            queue,
+            output=output,
+            replace=True,
+            exclude_format=grant["output"] if kind == "q" else None,
+        )
+        await queue.redis.delete(key)
+        await query.answer()
 
 
 @router.message(F.text | F.caption)
@@ -357,14 +548,14 @@ async def links(
     assert message.from_user
     value = message.text or message.caption or ""
     if value.startswith("/"):
-        return
+        return await download_error(lang, Code.URL).send(message)
     entities = message.entities or message.caption_entities or []
     embedded = [
         entity.url or entity.extract_from(value) for entity in entities if entity.type in ("url", "text_link")
     ]
     urls = find_links(value, embedded, config.max_links)
     if not urls:
-        await message.answer(tr(lang, "help"))
+        await download_error(lang, Code.URL).send(message)
         return
     await queue.rate(f"user:{message.from_user.id}", config.user_per_minute)
     seen = set()
@@ -385,27 +576,30 @@ async def links(
                 arrived_at=arrived_at if len(seen) == 1 else None,
             )
         except Failure as exc:
-            await message.answer(tr(lang, exc.code))
+            await download_error(lang, exc.code).send(message)
+
+
+@router.message()
+async def unsupported_message(message: Message, lang: str):
+    await download_error(lang, Code.URL).send(message)
+
+
+@router.callback_query()
+async def expired_callback(query: CallbackQuery, lang: str):
+    await query.answer(tr(lang, Code.EXPIRED), show_alert=True)
 
 
 async def register(bot: Bot, config: Config) -> None:
-    for index, code in enumerate(LANGUAGES, start=1):
-        commands = [BotCommand(command=row[0], description=row[index]) for row in COMMANDS]
+    for code in ("", *LANGUAGES):
+        commands = [BotCommand(command=row[0], description=row[1]) for row in COMMANDS]
         await bot.set_my_commands(commands, language_code=code)
-        if code == "ru":
-            await bot.set_my_commands(commands)
         for admin in config.admins:
             with contextlib.suppress(TelegramAPIError):
                 await bot.set_my_commands(
-                    [*commands, BotCommand(command=ADMIN[0], description=ADMIN[index])],
+                    [*commands, BotCommand(command=ADMIN[0], description=ADMIN[1])],
                     scope=BotCommandScopeChat(chat_id=admin),
                     language_code=code,
                 )
-                if code == "ru":
-                    await bot.set_my_commands(
-                        [*commands, BotCommand(command=ADMIN[0], description=ADMIN[index])],
-                        scope=BotCommandScopeChat(chat_id=admin),
-                    )
 
 
 def dispatcher(config: Config, repo: Repository, queue: Queue, bot: Bot) -> Dispatcher:

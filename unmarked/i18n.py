@@ -7,6 +7,7 @@ COMMANDS = (
     ("language", "Выбрать язык", "Change language", "Tilni o‘zgartirish"),
     ("premium", "Подписка Premium", "Premium subscription", "Premium obuna"),
     ("profile", "Мой аккаунт", "Your account", "Mening hisobim"),
+    ("settings", "Настройки", "Settings", "Sozlamalar"),
     ("referral", "Пригласить друга", "Invite a friend", "Do‘st taklif qilish"),
     ("support", "Поддержка", "Contact support", "Yordamga murojaat"),
     ("cancel", "Отменить загрузку", "Cancel downloads", "Yuklashni bekor qilish"),
@@ -16,18 +17,103 @@ COMMANDS = (
 )
 ADMIN = ("admin", "Управление ботом", "Manage the bot", "Bot boshqaruvi")
 
+ADMIN_COPY = {
+    "title": "Управление Unmarked Robot",
+    "stats": "Статистика",
+    "server": "Очередь и сервер",
+    "find": "Найти пользователя",
+    "limits": "Лимиты и цена",
+    "platforms": "Платформы",
+    "maintenance": "Обслуживание",
+    "ad": "Реклама",
+    "broadcast": "Рассылка",
+    "errors": "Журнал ошибок",
+    "refund": "Возврат Stars",
+    "prompt_find": "Отправьте числовой ID Telegram или @имя пользователя.",
+    "prompt_limits": "Отправьте параметр и значение, например free_daily 5.\n\n"
+    "free_daily — базовый дневной лимит\npremium_daily — дневной лимит Premium\npremium_stars — цена подписки в Stars",
+    "prompt_ad": "Отправьте код языка и текст до 350 символов. Чтобы удалить объявление, укажите код языка и дефис.",
+    "prompt_broadcast": "Отправьте текст рассылки. Максимум 4 000 символов. Следующий шаг — предпросмотр и подтверждение.",
+    "prompt_refund": "Отправьте ID платежа Telegram Stars. Возврат потребует подтверждения.",
+    "confirm": "Подтвердить",
+    "back": "Панель управления",
+    "cancel": "Отменить",
+    "expired": "Подтверждение устарело.",
+    "applied": "Изменения сохранены",
+    "confirmation": "Подтверждение действия",
+    "not_found": "Пользователь не найден. Проверьте ID или имя и попробуйте снова.",
+    "none": "Нет зарегистрированных ошибок.",
+    "choose_platform": "Выберите платформу, чтобы изменить доступность.",
+    "on": "Включено",
+    "off": "Выключено",
+    "on_verb": "Включить",
+    "off_verb": "Выключить",
+    "maintenance_confirm": "{action} режим обслуживания?",
+    "platform_confirm": "{action} загрузки с {platform}?",
+    "ban": "Ограничить доступ",
+    "unban": "Восстановить доступ",
+    "grant": "Выдать Premium на 30 дней",
+    "revoke": "Отозвать выданный Premium",
+    "account_confirm": "{action} для пользователя {user}?",
+    "account": "Пользователь {id}",
+    "account_details": "Имя: {username}\nPremium до: {premium}\nБонусные загрузки: {credits}",
+    "setting_confirm": "Установить {key} = {value}?",
+    "ad_confirm": "Сохранить объявление для языка «{lang}»?\n\n{value}",
+    "broadcast_confirm": "Отправить рассылку всем получателям?",
+    "refund_confirm": "Подтвердить возврат по платежу {value}?",
+    "stats_body": "Пользователи: {total} · Новые за сутки: {new}\nАктивные: {day} за сутки · {month} за 30 дней\n\n"
+    "Загрузки: {requests} · Успешно: {success} · Ошибки: {failed}\nИз кэша: {hit:.1f}%\n\n"
+    "Пользователи Premium: {premium} · Доход в Stars: {revenue}",
+    "queue_body": "В очереди: {free} базовых · {premium} Premium\nВ работе: {running} · Выбирают формат: {waiting}\n"
+    "Свободно на диске: {disk_free} из {disk_total} МБ",
+    "resources": "Память: {memory} МБ · Время ЦП: {cpu} с",
+    "broadcast_state": "Рассылка: {state} · Доставлено: {delivered} · Ошибки: {failed}",
+    "processor": "Медиапроцессор: {active} из {slots} слотов занято",
+    "perf_header": "Производительность за текущий и предыдущий час",
+    "perf_units": "P50 / P95 / P99, мс · число операций",
+    "perf_cache": "Доставлено из кэша: {hit} из {total} · {ratio:.1%}",
+    "perf_deferred": "Отложенные загрузки: {count}",
+    "perf_coalesced": "Ожидания общей загрузки: {count}",
+    "perf_failures": "{platform}: ошибок {failed} из {total} · {ratio:.1%}",
+}
+
+METRIC_LABELS = {
+    "ack": "Подтверждение ссылки",
+    "queue": "Ожидание в очереди",
+    "processor_wait": "Ожидание слота обработки",
+    "processor_rpc": "Запрос на обработку",
+    "metadata": "Получение данных о публикации",
+    "download": "Скачивание файла",
+    "processing": "Подготовка файла",
+    "upload": "Доставка в Telegram",
+    "upload_wait": "Ожидание отправки в Telegram",
+    "total": "Доставка целиком",
+}
+
+BROADCAST_STATES = {
+    "draft": "Черновик",
+    "queued": "В очереди",
+    "running": "Отправляется",
+    "finished": "Завершена",
+    "done": "Завершена",
+    "failed": "Ошибка",
+}
+
+
+def admin_text(key: str, /, **values) -> str:
+    return ADMIN_COPY[key].format(**values)
+
+
 MESSAGES = {
     "start": (
-        "👋 Добро пожаловать в Unmarked Robot!\n\nСкачивайте видео, фото и музыку из популярных "
-        "социальных сетей.\n\nПросто отправьте ссылку, а я сделаю всё остальное!",
-        "👋 Welcome to Unmarked Robot!\n\nDownload videos, photos, and music from social platforms. "
-        "Send a link to get started.",
-        "👋 Unmarked Robot’ga xush kelibsiz!\n\nIjtimoiy tarmoqlardan video, rasm va musiqa yuklang. "
-        "Boshlash uchun havolani yuboring.",
+        "Отправьте ссылку на открытую публикацию. Бот загрузит видео, фото или аудио прямо в этот чат.",
+        "Send a link to a public post to download its video, photos or audio in this chat.",
+        "Ochiq post havolasini yuboring. Video, rasm yoki audio shu chatga keladi.",
     ),
     "help": (
-        "Отправьте одну или несколько ссылок на публичные публикации. Короткие видео, фото и музыка "
-        "загружаются автоматически. Для длинных видео выберите доступное качество или аудио.",
+        "Отправьте одну или несколько ссылок на открытые публикации.\n\n"
+        "YouTube и другие длинные видео: выберите доступное качество или аудио.\n"
+        "Instagram, TikTok, Facebook и Pinterest: загрузка начнётся автоматически.",
         "Send one or more links to public posts. Short videos, photos, and music download automatically. "
         "For long videos, choose an available resolution or audio format.",
         "Ochiq postlarga bir yoki bir nechta havola yuboring. Qisqa video, rasm va musiqa avtomatik "
@@ -52,8 +138,16 @@ MESSAGES = {
         "ma’lumotlarini saqlaydi. Havolalar va vaqtinchalik fayllar yuklashda ishlatiladi. Yuklash tarixi "
         "{days} kun saqlanadi. Xabarlar va to‘lovlarni Telegram boshqaradi. Savollar: /support",
     ),
-    "language": ("Выберите язык", "Choose a language", "Tilni tanlang"),
-    "language_saved": ("Язык сохранён.", "Language saved.", "Til saqlandi."),
+    "language": (
+        "Выберите язык сообщений бота.",
+        "Choose the language for bot messages.",
+        "Bot xabarlari tilini tanlang.",
+    ),
+    "language_saved": (
+        "Язык интерфейса обновлён.",
+        "Interface language updated.",
+        "Interfeys tili yangilandi.",
+    ),
     "support": ("Поддержка: {contact}", "Support: {contact}", "Yordam: {contact}"),
     "pay_support": (
         "По вопросам оплаты и возвратов напишите {contact}. Укажите дату и ID платежа из /premium.",
@@ -65,30 +159,70 @@ MESSAGES = {
         "See the bot profile for support details.",
         "Yordam uchun bot profilini ko‘ring.",
     ),
-    "processing": ("🔍 Обрабатываю ссылку...", "🔍 Checking the link...", "🔍 Havola tekshirilmoqda..."),
-    "downloading": ("⏳ Скачиваю файл...", "⏳ Downloading...", "⏳ Fayl yuklanmoqda..."),
-    "preparing": ("⚙️ Готовлю файл...", "⚙️ Preparing the file...", "⚙️ Fayl tayyorlanmoqda..."),
-    "uploading": ("📤 Отправляю файл...", "📤 Sending the file...", "📤 Fayl yuborilmoqda..."),
-    "retry": ("⏳ Повторяю попытку...", "⏳ Retrying...", "⏳ Qayta urinilmoqda..."),
-    "done": ("✅ Готово!", "✅ Done!", "✅ Tayyor!"),
-    "cancel": ("Отмена", "Cancel", "Bekor qilish"),
+    "processing": ("Ссылка принята", "Link received", "Havola qabul qilindi"),
+    "downloading": ("Скачиваю файл", "Downloading file", "Fayl yuklanmoqda"),
+    "progress_value": ("Скачано {value}%", "Downloaded {value}%", "{value}% yuklandi"),
+    "preparing": ("Подготавливаю файл", "Preparing file", "Fayl tayyorlanmoqda"),
+    "uploading": ("Отправляю файл в Telegram", "Sending file to Telegram", "Fayl Telegram’ga yuborilmoqda"),
+    "retry": ("Повторяю загрузку", "Retrying download", "Qayta yuklanmoqda"),
+    "done": ("Файл готов", "File ready", "Fayl tayyor"),
+    "cancel": ("Отменить", "Cancel", "Bekor qilish"),
+    "retry_button": ("Повторить загрузку", "Retry download", "Qayta yuklash"),
+    "change_format": ("Выбрать другой формат", "Choose another format", "Boshqa formatni tanlash"),
+    "main_menu": ("Главное меню", "Main menu", "Bosh menyu"),
+    "back": ("Назад", "Back", "Orqaga"),
+    "settings": ("Настройки", "Settings", "Sozlamalar"),
+    "help_title": ("Как пользоваться", "How to download", "Qanday yuklanadi"),
+    "profile_title": ("Мой профиль", "My profile", "Profilim"),
+    "referral_title": ("Пригласить друга", "Invite a friend", "Do‘st taklif qilish"),
+    "support_title": ("Поддержка", "Support", "Yordam"),
+    "terms_title": ("Условия использования", "Terms of use", "Foydalanish shartlari"),
+    "privacy_title": ("Конфиденциальность", "Privacy", "Maxfiylik"),
+    "paysupport_title": ("Помощь с оплатой", "Payment support", "To‘lov bo‘yicha yordam"),
+    "language_title": ("Язык интерфейса", "Interface language", "Interfeys tili"),
+    "premium_title": ("Premium", "Premium", "Premium"),
+    "free_tier": ("Базовый тариф", "Free plan", "Bepul tarif"),
+    "quality": ("Качество видео", "Video quality", "Video sifati"),
+    "audio_title": ("Аудио", "Audio", "Audio"),
+    "open_invoice": ("Открыть счёт", "Open invoice", "Hisobni ochish"),
+    "invoice_ready": (
+        "Проверьте сумму и подтвердите оплату в Telegram.",
+        "Review the total and confirm in Telegram.",
+        "Summani tekshiring va Telegram’da tasdiqlang.",
+    ),
+    "payment_row": (
+        "{date} · {amount} ⭐ · {state}\nID платежа: {charge}",
+        "{date} · {amount} ⭐ · {state}\nCharge ID: {charge}",
+        "{date} · {amount} ⭐ · {state}\nTo‘lov ID: {charge}",
+    ),
+    "menu_hint": (
+        "Для новой загрузки отправьте ссылку сообщением.",
+        "Send a link to start a new download.",
+        "Yangi yuklash uchun havola yuboring.",
+    ),
+    "error_title": ("Загрузка не выполнена", "Download could not be completed", "Yuklash bajarilmadi"),
+    "file_limit": (
+        "Лимит для одного файла: {size} МБ.",
+        "File size limit: {size} MB.",
+        "Bitta fayl limiti: {size} MB.",
+    ),
     "cancel_none": ("Активных загрузок нет.", "There are no active downloads.", "Faol yuklashlar yo‘q."),
     "profile": (
-        "{tier}\nЛимит за день (UTC): {used}/{limit}\nБонусные загрузки: {credits}",
+        "{tier}\nЗагрузки за сутки (UTC): {used} из {limit}\nБонусные загрузки: {credits}",
         "{tier}\nDaily usage (UTC): {used}/{limit}\nBonus downloads: {credits}",
         "{tier}\nKunlik foydalanish (UTC): {used}/{limit}\nBonus yuklashlar: {credits}",
     ),
     "referral": (
-        "{link}\nПриглашено: {total}\nНаград получено: {paid}\nНачислим {reward} загрузок после "
-        "{minimum} успешных загрузок разных публикаций у нового пользователя.",
+        "Ваша ссылка\n{link}\n\nПриглашено: {total} · Наград получено: {paid}\n"
+        "Вы получите {reward} бонусных загрузок, когда приглашённый пользователь скачает {minimum} разных публикаций.",
         "{link}\nInvited: {total}\nRewards earned: {paid}\nEarn {reward} downloads when a new user "
         "successfully downloads {minimum} different posts.",
         "{link}\nTaklif qilinganlar: {total}\nOlingan mukofotlar: {paid}\nYangi foydalanuvchi "
         "{minimum} ta turli postni muvaffaqiyatli yuklasa, sizga {reward} ta yuklash beriladi.",
     ),
     "premium": (
-        "Premium · {price} ⭐ за 30 дней\nДо {limit} загрузок в сутки, приоритет и загрузка файлов "
-        "до {size} МБ. Без рекламы. Автопродление можно отключить здесь.",
+        "{price} ⭐ за 30 дней\n\nДо {limit} загрузок в сутки\nФайлы до {size} МБ\n"
+        "Приоритет в очереди, без рекламы\n\nАвтопродление можно отключить в этом разделе.",
         "Premium · {price} ⭐ every 30 days\nUp to {limit} downloads per day, priority, files up to "
         "{size} MB, and no ads. You can turn off auto-renewal here.",
         "Premium · har 30 kun uchun {price} ⭐\nKuniga {limit} ta yuklash, ustuvor navbat, "
@@ -104,6 +238,8 @@ MESSAGES = {
         "Uzaytirish sozlamasi yangilandi.",
     ),
     "history": ("История платежей", "Payment history", "To‘lovlar tarixi"),
+    "previous_page": ("Предыдущая", "Previous", "Oldingi"),
+    "next_page": ("Следующая", "Next", "Keyingi"),
     "no_payments": ("Платежей пока нет.", "No payments yet.", "Hali to‘lov yo‘q."),
     "refunded": ("Возврат", "Refunded", "Qaytarilgan"),
     "paid": ("Оплачено", "Paid", "To‘langan"),
@@ -117,13 +253,21 @@ MESSAGES = {
         "The invoice could not be verified. Open /premium or contact /paysupport.",
         "Hisob tasdiqlanmadi. /premium bo‘limini oching yoki /paysupport orqali murojaat qiling.",
     ),
-    "choose": ("Выберите формат", "Choose a format", "Formatni tanlang"),
+    "choose": (
+        "Выберите качество видео или аудиоформат.",
+        "Choose a video quality or an audio format.",
+        "Video sifati yoki audio formatini tanlang.",
+    ),
     "audio": ("{format} · аудио", "{format} · audio", "{format} · audio"),
     "convert": ("Скачать MP3", "Download MP3", "MP3 yuklash"),
     "mb": ("МБ", "MB", "MB"),
-    Code.URL: ("Пришлите корректную ссылку.", "Send a valid link.", "To‘g‘ri havola yuboring."),
+    Code.URL: (
+        "Отправьте ссылку на открытую публикацию.",
+        "Send a link to a public post.",
+        "Ochiq post havolasini yuboring.",
+    ),
     Code.PLATFORM: (
-        "Источник ссылки не поддерживается.",
+        "Эта платформа не поддерживается. Список примеров есть в разделе «Как пользоваться».",
         "This source isn’t available.",
         "Bu manba mavjud emas.",
     ),
@@ -158,9 +302,9 @@ MESSAGES = {
         "Bu havola allaqachon navbatda.",
     ),
     Code.UNAVAILABLE: (
-        "❌ Не удалось скачать файл. Попробуйте другую ссылку.",
-        "❌ Couldn’t download the file. Try another link.",
-        "❌ Fayl yuklanmadi. Boshqa havolani sinab ko‘ring.",
+        "Публикация недоступна. Проверьте, открывается ли она по ссылке, или отправьте другую.",
+        "This post is unavailable. Check the link or send a different one.",
+        "Post hozir ochilmayapti. Havolani tekshiring yoki boshqasini yuboring.",
     ),
     Code.RESTRICTED: (
         "Материал закрыт или требует доступа.",
@@ -183,7 +327,7 @@ MESSAGES = {
         "Yuklash vaqti tugadi.",
     ),
     Code.SIZE: (
-        "Файл превышает лимит. Выберите меньшее качество или проверьте /premium.",
+        "Файл превышает лимит. Для видео с выбором формата попробуйте меньшее разрешение или аудио.",
         "The file exceeds your limit. Choose a lower resolution or check /premium.",
         "Fayl limitdan katta. Pastroq sifatni tanlang yoki /premium bo‘limini tekshiring.",
     ),
@@ -199,7 +343,7 @@ MESSAGES = {
         "Xotira band. Keyin qayta urining.",
     ),
     Code.SERVICE: (
-        "Сервис временно недоступен. Попробуйте позже.",
+        "Бот временно недоступен. Попробуйте повторить загрузку чуть позже.",
         "Service temporarily unavailable. Try again later.",
         "Xizmat vaqtincha ishlamayapti. Keyin qayta urining.",
     ),

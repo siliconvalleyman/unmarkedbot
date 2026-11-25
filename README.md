@@ -1,6 +1,8 @@
 # Unmarked Robot
 
-Unmarked Robot is a Telegram-only media downloader. Send a link in a private bot chat. Short-form posts, photo galleries and SoundCloud audio are processed automatically. Long-form videos show a thumbnail, duration, and available format buttons. Russian is the fallback language, with English and Uzbek available in `/language`.
+Unmarked Robot is a Telegram-only media downloader. Send a link in a private bot chat. Instagram, TikTok, Facebook, Pinterest and other short-form posts are downloaded automatically. Long-form videos show a thumbnail, duration, available resolutions and audio formats. The interface starts in Russian. Users can explicitly switch to English or Uzbek under **Настройки → Язык интерфейса** or with `/language`.
+
+`/start` opens the main menu. Menus and download stages update the current message. Use **Отменить** on a pending download or `/cancel` to stop your active jobs. Retry buttons remain available on eligible failures for the format-menu timeout. After delivery, the status message is removed and the final attachment carries the confirmation.
 
 The bot handles public media that the requester is authorized to download. The adapter registry includes Instagram, TikTok, YouTube, Pinterest, Facebook, X, Threads, Reddit, VK, Vimeo, Dailymotion, SoundCloud and Rutube. Each host is a routing target. Actual availability depends on the post and the deployment’s network. Use the live checks below to qualify the platforms you intend to advertise. Public photo and carousel extraction uses gallery-dl where there is a matching post extractor. Threads uses public page metadata. Audio and video use yt-dlp with native downloaders. An operator may enable other host suffixes with `GENERIC_HOSTS`.
 
