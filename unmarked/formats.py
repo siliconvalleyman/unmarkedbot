@@ -1,8 +1,10 @@
 import math
+import re
 from dataclasses import asdict, dataclass
 from typing import Any
 
-HEIGHTS = (2160, 1440, 1080, 720, 480, 360)
+AUDIO_OUTPUTS = ("mp3", "m4a", "original")
+NATIVE_AUDIO = re.compile(r"a-[a-z0-9]{1,10}")
 SAFE_PROTOCOLS = {"http", "https", "http_dash_segments", "m3u8_native", "mhtml"}
 
 
@@ -13,6 +15,7 @@ class Choice:
     audio: str | None
     size: int | None
     height: int | None = None
+    codec: str | None = None
 
     def dict(self) -> dict:
         return asdict(self)
@@ -44,7 +47,16 @@ def compatible(fmt: dict) -> bool:
     )
 
 
-def choices(info: dict, limit: int, *, interactive: bool) -> list[Choice]:
+def is_audio_output(key: str) -> bool:
+    return key in AUDIO_OUTPUTS or bool(NATIVE_AUDIO.fullmatch(key))
+
+
+def audio_codec(fmt: dict) -> str:
+    name = str(fmt["acodec"]).partition(".")[0].lower()
+    return {"mp4a": "aac", "ec-3": "eac3", "ac-3": "ac3"}.get(name, name)
+
+
+def choices(info: dict) -> list[Choice]:
     duration = positive(info.get("duration"))
     formats = [fmt for fmt in info.get("formats") or [info] if compatible(fmt)]
     videos = [fmt for fmt in formats if fmt.get("vcodec") not in (None, "none")]
@@ -60,27 +72,21 @@ def choices(info: dict, limit: int, *, interactive: bool) -> list[Choice]:
         height = int(positive(video.get("height")) or 0)
         width = int(positive(video.get("width")) or height)
         resolution = min(height, width)
-        if interactive and resolution not in HEIGHTS:
-            continue
-        partners = [None] if video in audio or not audio_only else audio_only
-        for partner in partners:
-            sizes = [estimate(fmt, duration) for fmt in (video, partner) if fmt is not None]
-            size = sum(item or 0 for item in sizes) if all(item is not None for item in sizes) else None
-            if size is not None and size > limit or size is None and interactive:
-                continue
-            key = str(resolution) if resolution else "video"
-            choice = Choice(
-                key,
-                str(video["format_id"]),
-                str(partner["format_id"]) if partner else None,
-                size,
-                resolution or None,
-            )
-            h264 = str(video.get("vcodec")).startswith(("avc", "h264"))
-            frame_rate = positive(video.get("fps")) or 0
-            bitrate = positive(video.get("tbr")) or 0
-            results.append(((resolution, h264, frame_rate, bitrate), choice))
-            break
+        partner = audio_only[0] if video not in audio and audio_only else None
+        sizes = [estimate(fmt, duration) for fmt in (video, partner) if fmt is not None]
+        size = sum(item or 0 for item in sizes) if all(item is not None for item in sizes) else None
+        key = str(resolution) if resolution else "video"
+        choice = Choice(
+            key,
+            str(video["format_id"]),
+            str(partner["format_id"]) if partner else None,
+            size,
+            resolution or None,
+        )
+        h264 = str(video.get("vcodec")).startswith(("avc", "h264"))
+        frame_rate = positive(video.get("fps")) or 0
+        bitrate = positive(video.get("tbr")) or 0
+        results.append(((resolution, h264, frame_rate, bitrate), choice))
     results.sort(key=lambda result: result[0], reverse=True)
     resolutions: dict[str, Choice] = {}
     for _, choice in results:
@@ -89,10 +95,24 @@ def choices(info: dict, limit: int, *, interactive: bool) -> list[Choice]:
     if audio:
         best = audio_only[0] if audio_only else max(audio, key=audio_rank)
         for key, bitrate in (("mp3", 192), ("m4a", 160)):
-            source_size = estimate(best, duration)
             size = math.ceil(duration * bitrate * 125 * 1.04) if duration else None
-            if (size is None and not interactive or size is not None and size <= limit) and (
-                source_size is None or source_size <= limit * 3
-            ):
-                output.append(Choice(key, str(best["format_id"]), None, size))
+            output.append(Choice(key, str(best["format_id"]), None, size))
+        best_codec = audio_codec(best)
+        output.append(
+            Choice(
+                "original",
+                str(best["format_id"]),
+                None,
+                estimate(best, duration) if best in audio_only else None,
+                codec=best_codec,
+            )
+        )
+        seen = {best_codec}
+        for fmt in sorted(audio, key=lambda item: (item in audio_only, audio_rank(item)), reverse=True):
+            codec = audio_codec(fmt)
+            key = f"a-{codec}"
+            if codec not in seen and NATIVE_AUDIO.fullmatch(key):
+                size = estimate(fmt, duration) if fmt in audio_only else None
+                output.append(Choice(key, str(fmt["format_id"]), None, size, codec=codec))
+                seen.add(codec)
     return output

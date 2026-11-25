@@ -120,10 +120,17 @@ def test_request_filters_hop_headers_and_restricts_connect():
     assert b"range: bytes=0-15" in forwarded
 
 
-def test_formats_offer_available_fitting_choices():
+def test_formats_offer_all_public_resolutions_without_filtering_by_estimated_size():
     info = {
         "duration": 40,
         "formats": [
+            {
+                "format_id": "8k",
+                "height": 4320,
+                "width": 7680,
+                "vcodec": "vp9",
+                "acodec": "none",
+            },
             {
                 "format_id": "4k",
                 "height": 2160,
@@ -149,6 +156,13 @@ def test_formats_offer_available_fitting_choices():
                 "acodec": "mp4a",
             },
             {
+                "format_id": "small",
+                "height": 144,
+                "width": 256,
+                "vcodec": "avc1",
+                "acodec": "mp4a",
+            },
+            {
                 "format_id": "protected",
                 "height": 480,
                 "width": 854,
@@ -158,20 +172,34 @@ def test_formats_offer_available_fitting_choices():
                 "has_drm": True,
             },
             {"format_id": "sound", "filesize": 1_000_000, "vcodec": "none", "acodec": "mp4a", "abr": 192},
+            {"format_id": "opus", "vcodec": "none", "acodec": "opus", "abr": 128},
         ],
     }
-    items = choices(info, 25_000_000, interactive=True)
-    assert [item.key for item in items] == ["1080", "720", "mp3", "m4a"]
+    items = choices(info)
+    assert [item.key for item in items] == [
+        "4320",
+        "2160",
+        "1080",
+        "720",
+        "144",
+        "mp3",
+        "m4a",
+        "original",
+        "a-opus",
+    ]
     assert items[0].audio == "sound"
-    assert items[1].audio is None
-    assert items[0].size and items[0].size <= 25_000_000
+    assert items[3].audio is None
 
 
 def test_localization_and_errors():
+    from unmarked.errors import provider_rate
+
     assert language("uz-UZ") == "uz" and language("it") == "ru"
     assert all(len(items) == len(LANGUAGES) for items in MESSAGES.values())
     assert tr("en", Code.TIMEOUT) != tr("ru", Code.TIMEOUT)
     assert extract_failure("ERROR: sign in to confirm").code == Code.RESTRICTED
     assert extract_failure("The web client only works when logged-in").code == Code.RESTRICTED
     assert extract_failure("HTTP Error 429").code == Code.RATE
+    assert provider_rate("30").retry_after == 30
+    assert provider_rate("bad-header").retry_after == 0
     assert authorized(100, {100}) and not authorized(101, {100})

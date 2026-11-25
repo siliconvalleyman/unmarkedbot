@@ -1,12 +1,10 @@
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
-    CheckConstraint,
-    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -32,9 +30,6 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now(), index=True)
     active_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now(), index=True)
     banned: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
-    credits: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    granted_until: Mapped[datetime | None] = mapped_column(TIMESTAMP)
-    __table_args__ = (CheckConstraint("credits >= 0"),)
 
 
 class UserSetting(Base):
@@ -42,14 +37,6 @@ class UserSetting(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     language: Mapped[str] = mapped_column(String(2))
     manual: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
-
-
-class Usage(Base):
-    __tablename__ = "usage_limits"
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
-    day: Mapped[date] = mapped_column(Date, primary_key=True, index=True)
-    used: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    __table_args__ = (CheckConstraint("used >= 0"),)
 
 
 class Job(Base):
@@ -60,15 +47,11 @@ class Job(Base):
     platform: Mapped[str] = mapped_column(String(24))
     output: Mapped[str] = mapped_column(String(12))
     state: Mapped[str] = mapped_column(String(16))
-    premium: Mapped[bool] = mapped_column(Boolean)
-    limit: Mapped[int] = mapped_column(BigInteger)
     status_message: Mapped[int | None] = mapped_column(BigInteger)
     menu_message: Mapped[int | None] = mapped_column(BigInteger)
     metadata_json: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     delivered: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     attempt: Mapped[int] = mapped_column(Integer, default=0)
-    reserved_day: Mapped[date | None] = mapped_column(Date)
-    reserved_credit: Mapped[bool] = mapped_column(Boolean, default=False)
     cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
     lease_owner: Mapped[str | None] = mapped_column(String(32))
     lease_until: Mapped[datetime | None] = mapped_column(TIMESTAMP)
@@ -109,63 +92,6 @@ class Alias(Base):
     media_id: Mapped[str] = mapped_column(String(64))
     expires_at: Mapped[datetime] = mapped_column(TIMESTAMP, index=True)
     verified_until: Mapped[datetime | None] = mapped_column(TIMESTAMP)
-
-
-class Invoice(Base):
-    __tablename__ = "invoices"
-    id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    amount: Mapped[int] = mapped_column(Integer)
-    approved_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
-    checkout_id: Mapped[str | None] = mapped_column(String(255))
-    created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now(), index=True)
-    __table_args__ = (CheckConstraint("amount BETWEEN 1 AND 10000"),)
-
-
-class Subscription(Base):
-    __tablename__ = "subscriptions"
-    invoice_id: Mapped[str] = mapped_column(ForeignKey("invoices.id"), primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    initial_charge: Mapped[str] = mapped_column(String(255), unique=True)
-    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP, index=True)
-    auto_renew: Mapped[bool] = mapped_column(Boolean, default=True)
-
-
-class Payment(Base):
-    __tablename__ = "payments"
-    charge_id: Mapped[str] = mapped_column(String(255), primary_key=True)
-    invoice_id: Mapped[str] = mapped_column(ForeignKey("invoices.id"), index=True)
-    amount: Mapped[int] = mapped_column(Integer)
-    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP)
-    recurring: Mapped[bool] = mapped_column(Boolean)
-    created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now(), index=True)
-    refunded_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
-    __table_args__ = (CheckConstraint("amount BETWEEN 1 AND 10000"),)
-
-
-class Referral(Base):
-    __tablename__ = "referrals"
-    invited_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
-    inviter_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
-    successes: Mapped[int] = mapped_column(Integer, default=0)
-    rewarded_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
-    created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
-    __table_args__ = (CheckConstraint("invited_id <> inviter_id"),)
-
-
-class ReferralMedia(Base):
-    __tablename__ = "referral_media"
-    invited_id: Mapped[int] = mapped_column(
-        ForeignKey("referrals.invited_id", ondelete="CASCADE"), primary_key=True
-    )
-    media_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-
-
-class Advertisement(Base):
-    __tablename__ = "advertisements"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    language: Mapped[str] = mapped_column(String(2), unique=True)
-    text: Mapped[str] = mapped_column(String(350))
 
 
 class Platform(Base):

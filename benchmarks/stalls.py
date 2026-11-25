@@ -224,7 +224,6 @@ async def main(port):
         bot_token="12345:benchmark-only",
         generic_hosts="fixture.example",
         processor_url=f"http://127.0.0.1:{port}",
-        platform_per_minute=1000,
         worker_concurrency=1,
         delivery_concurrency=4,
         update_concurrency=4,

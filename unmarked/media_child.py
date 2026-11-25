@@ -13,8 +13,8 @@ from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, ExtractorError
 
 from unmarked.config import MB, Config
-from unmarked.errors import Code, Failure, extract_failure
-from unmarked.formats import Choice, choices, compatible, positive
+from unmarked.errors import Code, Failure, extract_failure, provider_rate
+from unmarked.formats import Choice, choices, compatible, is_audio_output, positive
 from unmarked.gallery import (
     Attachment,
     anonymous_http,
@@ -62,7 +62,7 @@ def fetch(session, url: str, target: Path, ceiling: int, *, progress: Path | Non
     with session.get(url, stream=True, timeout=(6, 14)) as response:
         http_parts(response.url)
         if response.status_code == 429:
-            raise Failure(Code.RATE)
+            raise provider_rate(response.headers.get("Retry-After", ""))
         if response.status_code in (401, 403):
             raise Failure(Code.RESTRICTED)
         if response.status_code >= 500:
@@ -108,9 +108,9 @@ def gallery_files(items: list[Attachment], session, work: Path, limit: int, budg
     results = []
     for index, item in enumerate(items):
         remaining = budget - sum(path.stat().st_size for path in work.iterdir())
-        if remaining < limit:
+        if remaining <= 0:
             raise Failure(Code.DISK)
-        ceiling = min(limit * 2, remaining) if len(items) == 1 and item.kind == "video" else limit
+        ceiling = remaining if item.kind == "video" else min(limit, remaining)
         raw = work / f"source-{index}"
         try:
             fetch(session, item.url, raw, ceiling, progress=work / "progress")
@@ -146,7 +146,7 @@ def process(request: dict, work: Path, config: Config) -> dict:
                     session,
                     link.url,
                     raw,
-                    min(limit * (2 if kind in ("mp3", "m4a") else 1), budget // 2),
+                    budget,
                     progress=work / "progress",
                 )
                 return {"media_id": media_id, "files": [convert(raw, None, kind, work, 0, limit, True)]}
@@ -173,7 +173,7 @@ def process(request: dict, work: Path, config: Config) -> dict:
             if video is None:
                 raise Failure(Code.FORMAT)
             raw = work / "source"
-            fetch(session, video.url, raw, min(limit * 3, budget // 2), progress=work / "progress")
+            fetch(session, video.url, raw, budget, progress=work / "progress")
             return {"media_id": media_id, "files": [convert(raw, None, mode, work, 0, limit, False)]}
 
         last_progress = 0.0
@@ -184,8 +184,8 @@ def process(request: dict, work: Path, config: Config) -> dict:
                 return
             total = event.get("total_bytes") or event.get("total_bytes_estimate")
             downloaded = event.get("downloaded_bytes", 0)
-            if downloaded > min(budget // 2, limit * 3):
-                raise Failure(Code.SIZE)
+            if downloaded > budget:
+                raise Failure(Code.DISK)
             timestamp = time.monotonic()
             if total and timestamp - last_progress >= 0.5:
                 last_progress = timestamp
@@ -224,7 +224,7 @@ def process(request: dict, work: Path, config: Config) -> dict:
                     try:
                         return {
                             "media_id": saved["media_id"],
-                            "files": [download(downloader, saved["entry"], mode, work, 0, limit)],
+                            "files": [download(downloader, saved["entry"], mode, work, 0, limit, budget)],
                         }
                     except (Failure, DownloadError, ExtractorError) as exc:
                         # Signed transport URLs may expire or be withdrawn before the menu does.
@@ -262,9 +262,10 @@ def process(request: dict, work: Path, config: Config) -> dict:
                     return result
                 files = []
                 for index, entry in enumerate(entries):
-                    if sum(path.stat().st_size for path in work.iterdir()) + limit > budget:
+                    remaining = budget - sum(path.stat().st_size for path in work.iterdir())
+                    if remaining <= 0:
                         raise Failure(Code.DISK)
-                    files.append(download(downloader, entry, mode, work, index, limit))
+                    files.append(download(downloader, entry, mode, work, index, limit, remaining))
                 return {"media_id": media_id, "files": files}
         except (DownloadError, ExtractorError, Failure) as exc:
             failure = exc if isinstance(exc, Failure) else extract_failure(str(exc))
@@ -280,7 +281,7 @@ def process(request: dict, work: Path, config: Config) -> dict:
                     raise
                 raise failure from exc
             raw = work / "source"
-            fetch(session, gallery[0].url, raw, min(limit * 2, budget // 2), progress=work / "progress")
+            fetch(session, gallery[0].url, raw, budget, progress=work / "progress")
             return {
                 "media_id": media_id,
                 "files": [convert(raw, None, gallery[0].kind, work, 0, limit, True)],
@@ -288,9 +289,9 @@ def process(request: dict, work: Path, config: Config) -> dict:
 
 
 def inspect(info: dict, media_id: str, limit: int, work: Path, session) -> dict:
-    formats = choices(info, limit, interactive=True)
+    formats = choices(info)
     if not formats:
-        raise Failure(Code.SIZE if choices(info, 2_000 * MB, interactive=True) else Code.FORMAT)
+        raise Failure(Code.FORMAT)
     poster = None
     if isinstance(info.get("thumbnail"), str):
         try:
@@ -328,7 +329,7 @@ def snapshot(info: dict, media_id: str, limit: int) -> dict | None:
         "tbr",
         "abr",
     }
-    for choice in choices(info, limit, interactive=False):
+    for choice in choices(info):
         ids = [key for key in (choice.video, choice.audio) if key]
         parts = [formats.get(key) for key in ids]
         if not parts or any(
@@ -361,22 +362,30 @@ def snapshot(info: dict, media_id: str, limit: int) -> dict | None:
     }
 
 
-def download(ydl, entry: dict, mode: str, work: Path, index: int, limit: int) -> dict:
-    options = choices(entry, limit, interactive=False)
+def download(ydl, entry: dict, mode: str, work: Path, index: int, limit: int, budget: int) -> dict:
+    options = choices(entry)
     if mode != "auto":
         options = [option for option in options if option.key == mode]
     else:
-        options = [option for option in options if option.key != "mp3"]
+        video = [option for option in options if not is_audio_output(option.key)]
+        options = video or [option for option in options if option.key == "m4a"]
+        options.sort(key=lambda option: bool(option.size and option.size > limit))
     if not options:
-        raise Failure(Code.SIZE if choices(entry, 2000 * MB, interactive=False) else Code.FORMAT)
+        raise Failure(Code.FORMAT)
     formats = {str(fmt["format_id"]): fmt for fmt in entry.get("formats") or [entry] if compatible(fmt)}
     last_error = Failure(Code.SIZE)
     for index_option, option in enumerate(options):
         main = work / f"stream-{index}-{index_option}-a"
         extra = work / f"stream-{index}-{index_option}-b"
         try:
-            get_stream(ydl, entry, formats, option, main, extra, limit)
-            kind = option.key if option.key in ("mp3", "m4a") else "video"
+            get_stream(ydl, entry, formats, option, main, extra, budget)
+            kind = (
+                option.key
+                if option.key in ("mp3", "m4a")
+                else "original"
+                if is_audio_output(option.key)
+                else "video"
+            )
             return convert(
                 main,
                 extra if option.audio else None,
@@ -397,12 +406,14 @@ def download(ydl, entry: dict, mode: str, work: Path, index: int, limit: int) ->
 
 
 @phase("download")
-def get_stream(ydl, entry: dict, formats: dict, option: Choice, main: Path, extra: Path, limit: int) -> None:
-    source_limit = limit * (3 if option.key in ("mp3", "m4a") else 2)
-    ydl.params["max_filesize"] = source_limit
+def get_stream(ydl, entry: dict, formats: dict, option: Choice, main: Path, extra: Path, budget: int) -> None:
     for format_id, target in ((option.video, main), (option.audio, extra)):
         if format_id is None:
             continue
+        remaining = budget - (main.stat().st_size if target == extra else 0)
+        if remaining <= 0:
+            raise Failure(Code.DISK)
+        ydl.params["max_filesize"] = remaining
         selected = {**entry, **formats[format_id]}
         selected.pop("requested_formats", None)
         selected.pop("requested_downloads", None)
@@ -433,11 +444,11 @@ def get_stream(ydl, entry: dict, formats: dict, option: Choice, main: Path, extr
 @phase("processing")
 def convert(raw: Path, audio: Path | None, kind: str, work: Path, index: int, limit: int, optimize: bool):
     write_progress(work / "progress", -1)
-    ext = {"photo": "jpg", "video": "mp4"}.get(kind, kind)
+    ext = {"photo": "jpg", "video": "mp4", "original": "mka"}.get(kind, kind)
     output = work / f"media-{index}.{ext}"
     details: dict = {}
     if kind == "photo":
-        details = image_file(raw, output, budget=min(limit, 9 * MB))
+        details = image_file(raw, output, budget=min(limit, 10 * MB))
         if max(details["width"], details["height"]) > 20 * min(details["width"], details["height"]):
             kind = "document"
     elif kind == "video":
@@ -445,7 +456,7 @@ def convert(raw: Path, audio: Path | None, kind: str, work: Path, index: int, li
         details["thumbnail"] = thumbnail(output, work, index)
     else:
         audio_file(raw, output, kind, limit)
-        kind = "audio"
+        kind = "document" if kind == "original" else "audio"
     size = output.stat().st_size
     if not 0 < size <= limit:
         raise Failure(Code.SIZE)
@@ -462,11 +473,12 @@ def main():
         if os.name != "nt":
             import resource
 
-            max_file = min(request["budget"], max(60 * MB, request["limit"] * 3))
-            resource.setrlimit(resource.RLIMIT_FSIZE, (max_file, max_file))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (request["budget"], request["budget"]))
         result = process(request, work, Config())
     except Failure as exc:
         result = {"error": exc.code.value}
+        if exc.retry_after:
+            result["retry_after"] = exc.retry_after
     except requests.Timeout:
         result = {"error": Code.TIMEOUT.value}
     except requests.RequestException:

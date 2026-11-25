@@ -11,23 +11,20 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 from redis.exceptions import RedisError
-from sqlalchemy import distinct, func, select
+from sqlalchemy import func, select
 
 from unmarked.broadcast import create_draft
 from unmarked.errors import Code, Failure
-from unmarked.i18n import BROADCAST_STATES, LANGUAGES, admin_text, tr
+from unmarked.i18n import BROADCAST_STATES, admin_text, tr
 from unmarked.interface import Screen, button, home, screen
 from unmarked.metrics import performance_summary
 from unmarked.models import (
-    Advertisement,
     Audit,
     Broadcast,
     History,
     Job,
-    Payment,
     Platform,
     Setting,
-    Subscription,
     User,
 )
 from unmarked.repository import now
@@ -35,9 +32,7 @@ from unmarked.resources import resources
 from unmarked.urls import ADAPTERS
 
 ID = re.compile(r"^[1-9][0-9]{0,18}$")
-CHARGE = re.compile(r"^[A-Za-z0-9_+=./:-]{1,255}$")
-LIMITS = {"free_daily": (0, 10000), "premium_daily": (1, 10000), "premium_stars": (1, 10000)}
-PROMPTS = {name: admin_text(f"prompt_{name}") for name in ("find", "limits", "ad", "broadcast", "refund")}
+PROMPTS = {name: admin_text(f"prompt_{name}") for name in ("find", "broadcast")}
 PLATFORMS = {item.name for item in ADAPTERS} | {"generic"}
 router = Router(name="admin")
 router.message.filter(F.chat.type == "private")
@@ -63,10 +58,9 @@ def admin_view(name: str, body: str = "", rows=None) -> Screen:
 def panel() -> Screen:
     sections = (
         ("stats", "server"),
-        ("find", "limits"),
+        ("find", "errors"),
         ("platforms", "maintenance"),
-        ("ad", "broadcast"),
-        ("errors", "refund"),
+        ("broadcast",),
     )
     rows = [[admin_button(name, name) for name in row] for row in sections]
     rows.append([button(tr("ru", "main_menu"), "a:exit")])
@@ -107,17 +101,6 @@ async def statistics(repo) -> str:
             or 0
         )
         success = int(outcomes.get("success", 0))
-        paid_users = select(Subscription.user_id).where(Subscription.expires_at > timestamp)
-        premium = await db.scalar(
-            select(func.count(distinct(User.id))).where(
-                (User.granted_until > timestamp) | User.id.in_(paid_users),
-            )
-        )
-        revenue = await db.scalar(
-            select(func.coalesce(func.sum(Payment.amount), 0)).where(
-                Payment.refunded_at.is_(None),
-            )
-        )
     summary = admin_text(
         "stats_body",
         total=total,
@@ -128,8 +111,6 @@ async def statistics(repo) -> str:
         success=success,
         failed=outcomes.get("failed", 0),
         hit=100 * hit / max(1, success),
-        premium=premium,
-        revenue=revenue,
     )
     return summary + (
         "\n\n" + "\n".join(f"{platform} · {count}" for platform, count in platforms) if platforms else ""
@@ -145,7 +126,7 @@ async def open_admin(message: Message, state: FSMContext, config):
 
 
 @router.callback_query(F.data.startswith("a:"))
-async def actions(query: CallbackQuery, state: FSMContext, config, repo, queue, payments, lang: str):
+async def actions(query: CallbackQuery, state: FSMContext, config, repo, queue, lang: str):
     user = query.from_user.id
     message = query.message
     if not authorized(user, config.admins) or not isinstance(message, Message) or message.chat.id != user:
@@ -163,7 +144,7 @@ async def actions(query: CallbackQuery, state: FSMContext, config, repo, queue, 
             await query.answer(admin_text("expired"))
             return
         await state.clear()
-        await apply_change(repo, payments, user, data["change"], data["value"])
+        await apply_change(repo, user, data["change"], data["value"])
         await query.answer(admin_text("applied"))
         await edit_panel(message, panel())
         return
@@ -187,15 +168,14 @@ async def actions(query: CallbackQuery, state: FSMContext, config, repo, queue, 
                 ).all()
             )
             latest = await db.scalar(select(Broadcast).order_by(Broadcast.created_at.desc()).limit(1))
-        free, premium = await queue.counts()
+        queued = await queue.counts()
         disk, usage = await asyncio.gather(
             asyncio.to_thread(lambda: shutil.disk_usage(config.spool if config.spool.exists() else ".")),
             asyncio.to_thread(resources),
         )
         text = admin_text(
             "queue_body",
-            free=free,
-            premium=premium,
+            queued=queued,
             running=jobs.get("running", 0),
             waiting=jobs.get("waiting", 0),
             disk_free=disk.free // 10**6,
@@ -272,7 +252,7 @@ async def actions(query: CallbackQuery, state: FSMContext, config, repo, queue, 
             ),
             replace=True,
         )
-    elif action.startswith(("ban:", "unban:", "grant:", "revoke:")):
+    elif action.startswith(("ban:", "unban:")):
         change, value = action.split(":", 1)
         if ID.fullmatch(value) and int(value) not in config.admins:
             await confirm(
@@ -325,8 +305,6 @@ async def admin_input(message: Message, state: FSMContext, config, repo):
                 )
             else:
                 user = None
-            if user:
-                premium = await repo.entitlement(db, user)
         if not user:
             await admin_view(action, admin_text("not_found")).send(message)
             return
@@ -340,55 +318,22 @@ async def admin_input(message: Message, state: FSMContext, config, repo):
                         f"a:{'unban' if user.banned else 'ban'}:{user.id}",
                     )
                 ],
-                [
-                    admin_button("grant", f"grant:{user.id}"),
-                ],
-                [
-                    admin_button("revoke", f"revoke:{user.id}"),
-                ],
             ]
         await screen(
             admin_text("account", id=user.id),
             admin_text(
                 "account_details",
                 username=f"@{user.username}" if user.username else "—",
-                premium=f"{premium:%d.%m.%Y %H:%M} UTC" if premium else "—",
-                credits=user.credits,
+                state=admin_text("restricted" if user.banned else "available"),
             ),
             [*buttons, [admin_button("back", "home")]],
         ).send(message)
-    elif action == "limits":
-        key, _, raw = text.partition(" ")
-        if (
-            key not in LIMITS
-            or len(raw) > 5
-            or not raw.isdecimal()
-            or not LIMITS[key][0] <= int(raw) <= LIMITS[key][1]
-        ):
-            await admin_view(action, PROMPTS[action]).send(message)
-            return
-        await confirm(
-            message, state, "setting", [key, int(raw)], admin_text("setting_confirm", key=key, value=raw)
-        )
-    elif action == "ad":
-        lang, _, value = text.partition(" ")
-        if lang not in LANGUAGES or not 1 <= len(value) <= 350:
-            await admin_view(action, PROMPTS[action]).send(message)
-            return
-        await confirm(
-            message, state, "ad", [lang, value], admin_text("ad_confirm", lang=LANGUAGES[lang], value=value)
-        )
     elif action == "broadcast":
         if not 1 <= len(text) <= 4000:
             await admin_view(action, PROMPTS[action]).send(message)
             return
         draft = await create_draft(repo, message.from_user.id, text)
         await confirm(message, state, "broadcast", draft, f"{admin_text('broadcast_confirm')}\n\n{text}")
-    elif action == "refund":
-        if not CHARGE.fullmatch(text):
-            await admin_view(action, PROMPTS[action]).send(message)
-            return
-        await confirm(message, state, "refund", text, admin_text("refund_confirm", value=text))
 
 
 async def upsert_setting(db, key: str, value) -> None:
@@ -398,53 +343,22 @@ async def upsert_setting(db, key: str, value) -> None:
     await db.execute(stmt.on_conflict_do_update(index_elements=[Setting.name], set_={"value": value}))
 
 
-async def apply_change(repo, payments, admin: int, change: str, value):
+async def apply_change(repo, admin: int, change: str, value):
     if not authorized(admin, repo.config.admins):
         raise Failure(Code.BANNED)
-    if change == "refund":
-        await payments.refund(admin, value)
-        return
     async with repo.sessions.begin() as db:
         target = None
         if change == "maintenance":
             await upsert_setting(db, "maintenance", value)
-        elif change == "setting":
-            from sqlalchemy import text
-
-            await db.execute(text("SELECT pg_advisory_xact_lock(928622)"))
-            target, amount = value
-            if (
-                target == "free_daily"
-                and amount > int(await repo.get_setting("premium_daily", db))
-                or target == "premium_daily"
-                and amount < int(await repo.get_setting("free_daily", db))
-            ):
-                raise Failure(Code.LIMIT)
-            await upsert_setting(db, target, amount)
         elif change == "platform":
             target, enabled = value
             await db.merge(Platform(name=target, enabled=enabled))
-        elif change in ("ban", "unban", "grant", "revoke"):
+        elif change in ("ban", "unban"):
             if value in repo.config.admins:
                 raise Failure(Code.RESTRICTED)
             account = await db.get_one(User, value, with_for_update=True)
             target = str(value)
-            if change in ("ban", "unban"):
-                account.banned = change == "ban"
-            elif change == "grant":
-                account.granted_until = max(now(), account.granted_until or now()) + timedelta(days=30)
-            else:
-                account.granted_until = None
-        elif change == "ad":
-            target, content = value
-            existing = await db.scalar(select(Advertisement).where(Advertisement.language == target))
-            if existing:
-                if content == "-":
-                    await db.delete(existing)
-                else:
-                    existing.text = content
-            elif content != "-":
-                db.add(Advertisement(language=target, text=content))
+            account.banned = change == "ban"
         elif change == "broadcast":
             item = await db.get_one(Broadcast, value, with_for_update=True)
             if item.admin_id != admin or item.state != "draft":

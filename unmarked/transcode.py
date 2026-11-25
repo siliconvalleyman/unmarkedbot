@@ -94,6 +94,9 @@ def audio_file(source: Path, output: Path, kind: str, limit: int) -> None:
         "-map_metadata",
         "-1",
     ]
+    if kind == "original":
+        execute([*common, "-c:a", "copy", str(output)])
+        return
     if audio["codec_name"] == input_codec:
         execute([*common, "-c:a", "copy", str(output)])
         if output.stat().st_size <= limit:

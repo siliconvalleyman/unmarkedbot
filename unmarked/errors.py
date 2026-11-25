@@ -1,6 +1,7 @@
 import json
 import logging
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from enum import StrEnum
 
 
@@ -11,7 +12,7 @@ class Code(StrEnum):
     MAINTENANCE = "maintenance"
     BANNED = "banned"
     RATE = "rate"
-    LIMIT = "limit"
+    BUSY = "busy"
     DUPE = "dupe"
     UNAVAILABLE = "unavailable"
     RESTRICTED = "restricted"
@@ -27,13 +28,26 @@ class Code(StrEnum):
     EXPIRED = "expired"
 
 
-RETRYABLE = {Code.NETWORK, Code.TIMEOUT, Code.RATE, Code.SERVICE, Code.UPLOAD, Code.DISK}
+RETRYABLE = {Code.NETWORK, Code.TIMEOUT, Code.RATE, Code.BUSY, Code.SERVICE, Code.UPLOAD, Code.DISK}
 
 
 class Failure(Exception):
-    def __init__(self, code: Code):
+    def __init__(self, code: Code, *, retry_after: float = 0):
         self.code = code
+        self.retry_after = retry_after
         super().__init__(code.value)
+
+
+def provider_rate(retry_after: str = "") -> Failure:
+    try:
+        if retry_after.isascii() and retry_after.isdecimal():
+            delay = float(int(retry_after))
+        else:
+            when = parsedate_to_datetime(retry_after)
+            delay = (when.astimezone(UTC) - datetime.now(UTC)).total_seconds()
+    except (ValueError, OverflowError):
+        delay = 0
+    return Failure(Code.RATE, retry_after=max(0, delay))
 
 
 def extract_failure(message: str) -> Failure:

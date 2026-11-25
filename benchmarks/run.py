@@ -196,7 +196,6 @@ async def main(args):
             generic_hosts="fixture.example",
             spool=fixtures.spool,
             processor_url=f"http://127.0.0.1:{args.port}",
-            platform_per_minute=20_000,
             worker_concurrency=3,
             media_sends_per_second=1000,
         )

@@ -11,6 +11,7 @@ from aiogram import Bot
 from aiogram.exceptions import (
     TelegramAPIError,
     TelegramBadRequest,
+    TelegramEntityTooLarge,
     TelegramForbiddenError,
     TelegramRetryAfter,
 )
@@ -88,13 +89,11 @@ class Worker:
             return
         self.metrics.observe("queue", (now() - job.available_at).total_seconds())
         lang = "ru"
-        delay = 0
+        delay = 0.0
         try:
-            lang, premium, denial = await self.repo.worker_access(job.user_id, job.platform)
+            lang, denial = await self.repo.worker_access(job.user_id, job.platform)
             if denial:
                 raise Failure(denial)
-            job.limit = min(job.limit, self.config.file_bytes(premium))
-            job.premium = premium
             if job.cancel_requested:
                 raise Failure(Code.CANCELLED)
             if job.attempt > self.config.max_attempts:
@@ -117,13 +116,15 @@ class Worker:
                 await self.failure_status(job, lang, Code.CANCELLED)
             return
         except Failure as exc:
-            code = exc.code
+            code, delay = exc.code, exc.retry_after
         except TelegramRetryAfter as exc:
             code, delay = Code.UPLOAD, exc.retry_after
         except TelegramForbiddenError:
             code = Code.CANCELLED
-        except TelegramBadRequest:
-            code = Code.UPLOAD
+        except TelegramEntityTooLarge:
+            code = Code.SIZE
+        except TelegramBadRequest as exc:
+            code = Code.SIZE if "file is too big" in exc.message.lower() else Code.UPLOAD
         except TelegramAPIError:
             code = Code.NETWORK
         except TimeoutError:
@@ -189,14 +190,16 @@ class Worker:
             self.bot,
             job.user_id,
             job.status_message,
-            download_error(lang, code, job.id, retry=retry, reformat=reformat, limit=job.limit),
+            download_error(
+                lang, code, job.id, retry=retry, reformat=reformat, limit=self.config.upload_bytes
+            ),
             terminal=True,
             caption=bool((job.metadata_json or {}).get("caption")),
         )
 
     async def schedule(self, job, due: float) -> None:
         with contextlib.suppress(RedisError, OSError, TimeoutError):
-            await self.queue.schedule(job.id, job.premium, due)
+            await self.queue.schedule(job.id, due)
 
     async def work(self, job, owner: str, lang: str) -> None:
         if job.output == "inspect":
@@ -304,7 +307,7 @@ class Worker:
                 await self.cache.put(self.cache.request_key(job) + ":menu", menu, 90)
                 return
             key = self.cache.file_key(job, media_id)
-            if cached := await self.repo.cache(key, job.limit):
+            if cached := await self.repo.cache(key):
                 await self.repo.remember_media(job.url, media_id)
                 await self.cache.remember(job, media_id, cached, time() + self.config.cache_access_seconds)
                 if await self.deliver_cached(job, owner, lang, media_id, cached):
@@ -317,7 +320,6 @@ class Worker:
                     pass
 
     async def request(self, endpoint: str, folder: Path, job, lang: str) -> dict:
-        await self.queue.rate(f"extract:{job.platform}", self.config.platform_per_minute)
         operation_timeout = (
             min(self.config.inspection_timeout, self.config.download_timeout)
             if job.output == "inspect"
@@ -327,7 +329,7 @@ class Worker:
         async def fetch():
             async with self.http.post(
                 endpoint,
-                json={"url": job.url, "output": job.output, "limit": job.limit},
+                json={"url": job.url, "output": job.output, "limit": self.config.upload_bytes},
                 timeout=ClientTimeout(total=operation_timeout + 9, connect=5, sock_connect=4),
             ) as r:
                 r.raise_for_status()
@@ -346,7 +348,7 @@ class Worker:
                         if isinstance(seconds, (float, int)):
                             self.metrics.observe(stage, seconds)
                     if "error" in result:
-                        raise Failure(Code(result["error"]))
+                        raise Failure(Code(result["error"]), retry_after=result.get("retry_after", 0))
                     return result
                 if job.output == "inspect":
                     continue
@@ -378,7 +380,14 @@ class Worker:
         choices = [choice for choice in result["choices"] if choice["key"] != excluded]
         if not choices:
             raise Failure(Code.SIZE if excluded else Code.FORMAT)
-        view = format_screen(lang, job.id, result.get("title") or "", int(result["duration"]), choices)
+        view = format_screen(
+            lang,
+            job.id,
+            result.get("title") or "",
+            int(result["duration"]),
+            choices,
+            self.config.upload_bytes,
+        )
         poster = result.get("poster_id")
         if folder and result.get("poster"):
             poster = SpoolInput(folder, result["poster"], 2_000_000)
@@ -427,7 +436,7 @@ class Worker:
                 if job.delivered[index]["kind"] != item["kind"]:
                     raise Failure(Code.UNAVAILABLE)
                 continue
-            if item["size"] > job.limit:
+            if folder is not None and item["size"] > self.config.upload_bytes:
                 raise Failure(Code.SIZE)
             waiting = perf_counter()
             await self.queue.pace_media(self.cache.namespace, self.config.media_sends_per_second)
@@ -448,7 +457,13 @@ class Worker:
             try:
                 caption = tr(lang, "done") if index == len(items) - 1 else None
                 _, file_id = await send_item(
-                    self.bot, job.user_id, item, folder, job.limit, markup=markup, caption=caption
+                    self.bot,
+                    job.user_id,
+                    item,
+                    folder,
+                    self.config.upload_bytes,
+                    markup=markup,
+                    caption=caption,
                 )
             finally:
                 self.metrics.observe("upload", perf_counter() - started)
@@ -457,9 +472,8 @@ class Worker:
                 await self.repo.media_checkpoint(job.id, owner, job.delivered)
 
     async def complete(self, job, owner, lang, media_id, *, cached, cache_key=None):
-        ad = None
         if cached:
-            ad = await self.repo.finish_cached(job.id, owner, media_id, job.delivered, lang)
+            await self.repo.finish_cached(job.id, owner, job.delivered)
         else:
             await self.repo.finish(
                 job.id,
@@ -473,21 +487,14 @@ class Worker:
         if cache_key:
             files = [{k: v for k, v in item.items() if k != "message_id"} for item in job.delivered]
             await self.cache.remember(job, media_id, files, time() + self.config.cache_access_seconds)
-        with contextlib.suppress(TelegramAPIError, SQLAlchemyError, RedisError):
-            if not cached and not job.premium:
-                ad = await self.repo.advertisement(lang)
-            if ad and not job.premium:
-                await self.bot.send_message(job.user_id, ad)
-            await erase(self.bot, job.user_id, job.status_message)
+        await erase(self.bot, job.user_id, job.status_message)
 
     async def consume(self):
-        turn = 0
         while not self.stop.is_set():
             try:
-                item = await self.queue.next(turn % 5 != 4)
+                item = await self.queue.next()
                 if item:
                     await self.run_one(item)
-                    turn += 1
             except TRANSIENT as exc:
                 log.warning("worker_dependency_%s", type(exc).__name__)
                 await asyncio.sleep(2)

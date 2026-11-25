@@ -3,13 +3,10 @@ from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from aiogram.types import SuccessfulPayment
-from sqlalchemy import select
 
 from unmarked.config import Config
 from unmarked.errors import Code, Failure
-from unmarked.models import Job, Referral, Subscription
-from unmarked.payments import Payments
+from unmarked.models import Job
 from unmarked.queue import Queue
 from unmarked.repository import Repository, now
 from unmarked.urls import normalize
@@ -32,10 +29,6 @@ async def services():
     config = Config(
         database_url=database,
         redis_url=redis_url,
-        free_daily=1,
-        premium_daily=10,
-        referral_downloads=2,
-        referral_credits=3,
         admin_ids="909",
     )
     repo = Repository(config)
@@ -45,7 +38,7 @@ async def services():
 
         await db.execute(
             text(
-                "TRUNCATE users, media_cache, media_aliases, application_settings, advertisements, "
+                "TRUNCATE users, media_cache, media_aliases, application_settings, "
                 "platform_configuration, broadcasts, admin_audit_logs RESTART IDENTITY CASCADE"
             )
         )
@@ -57,134 +50,65 @@ async def services():
         await repo.engine.dispose()
 
 
-async def test_queue_limits_resume_and_cache(services):
+async def test_shared_queue_resume_and_cache(services):
     repo, queue = services
-    await repo.touch(100, None, "en", None)
-    free = await repo.submit(100, normalize(FIRST), 1)
-    assert free.output == "inspect"
+    await repo.touch(100, None, "en")
+    job = await repo.submit(100, normalize(FIRST), 1)
+    assert job.output == "inspect"
     with pytest.raises(Failure) as duplicate:
         await repo.submit(100, normalize(FIRST), 1)
     assert duplicate.value.code == Code.DUPE
-    with pytest.raises(Failure) as limit:
-        await repo.submit(100, normalize(OTHER), 1)
-    assert limit.value.code == Code.LIMIT
-    await queue.publish(free.id, False)
-    await queue.publish("premium", True)
-    assert await queue.next(True) == "premium"
-    assert await queue.next(True) == free.id
-    claimed = await repo.claim(free.id, "owner")
+    await repo.touch(101, None, "ru")
+    next_job = await repo.submit(101, normalize(OTHER), 1)
+    await queue.publish(next_job.id, next_job.available_at.timestamp())
+    await queue.publish(job.id, job.available_at.timestamp())
+    assert await queue.next() == job.id
+    assert await queue.next() == next_job.id
+    await repo.cancel(101, next_job.id)
+    claimed = await repo.claim(job.id, "owner")
     assert claimed and claimed.attempt == 1
-    assert await repo.claim(free.id, "racer") is None
-    await repo.wait_for_selection(free.id, "owner", {"choices": [{"key": "720", "size": 4_000_000}]}, 2)
+    assert await repo.claim(job.id, "racer") is None
+    await repo.wait_for_selection(job.id, "owner", {"choices": [{"key": "4320", "size": 400_000_000}]}, 2)
     with pytest.raises(Failure):
-        await repo.choose(free.id, 200, "720", 3)
-    await repo.choose(free.id, 100, "720", 3)
-    assert await repo.claim(free.id, "downloader")
+        await repo.choose(job.id, 200, "4320", 3)
+    assert (await repo.choose(job.id, 100, "4320", 3)).output == "4320"
+    assert await repo.claim(job.id, "downloader")
     async with repo.sessions.begin() as db:
-        job = await db.get_one(Job, free.id)
+        job = await db.get_one(Job, job.id)
         job.lease_until = now() - timedelta(seconds=1)
-    assert (await repo.active_jobs()) == [(free.id, False)]
-    assert await repo.claim(free.id, "replacement")
-    await repo.finish(free.id, "replacement", Code.NETWORK)
-    assert (await repo.profile(100))[1] == 0
+    assert list(await repo.active_jobs()) == [job.id]
+    assert await repo.claim(job.id, "replacement")
+    await repo.finish(job.id, "replacement", Code.NETWORK)
     await repo.store_cache("key", [{"id": "bot-file-id", "kind": "video", "size": 123}])
-    assert await repo.cache("key", 999)
-    assert not await repo.cache("key", 100)
+    assert await repo.cache("key")
     await repo.invalidate_cache("key")
-    assert await repo.cache("key", 999) is None
+    assert await repo.cache("key") is None
 
 
-async def test_distinct_referrals_admin_authorization_and_cancellation(services):
+async def test_repeat_downloads_without_cooldown_and_admin_abuse_controls(services):
     from unmarked.admin import apply_change
 
     repo, _ = services
-    await repo.touch(200, None, "ru", 200)
-    await repo.touch(201, None, "ru", 200)
-    await repo.touch(201, None, "en", None)
+    await repo.touch(200, None, "ru")
+    await repo.touch(201, None, "ru")
     await repo.set_language(201, "uz")
-    assert await repo.touch(201, None, "en", None) == "uz"
-    for _ in range(2):
+    assert await repo.touch(201, None, "en") == "uz"
+    for _ in range(55):
         job = await repo.submit(201, normalize(SHORT), 1)
-        await repo.claim(job.id, "worker")
+        assert await repo.claim(job.id, "worker")
         await repo.finish(job.id, "worker", media_id="same")
-        async with repo.sessions.begin() as db:
-            from sqlalchemy import update
-
-            from unmarked.models import Usage
-
-            await db.execute(update(Usage).values(used=0).where(Usage.user_id == 201))
-    assert await repo.referral_stats(200) == (1, 0)
-    job = await repo.submit(201, normalize(OTHER), 1)
-    await repo.claim(job.id, "worker")
-    await repo.finish(job.id, "worker", media_id="different")
-    assert await repo.referral_stats(200) == (1, 1)
-    assert (await repo.profile(200))[-1] == 3
-    async with repo.sessions() as db:
-        assert await db.get(Referral, 200) is None
     with pytest.raises(Failure):
-        await apply_change(repo, None, 201, "ban", 200)
-    await apply_change(repo, None, 909, "ban", 201)
+        await apply_change(repo, 201, "ban", 200)
+    await apply_change(repo, 909, "ban", 201)
     with pytest.raises(Failure) as blocked:
         await repo.submit(201, normalize(OTHER), 1)
     assert blocked.value.code == Code.BANNED
     queued = await repo.submit(200, normalize(OTHER), 1)
     assert (await repo.cancel(200, queued.id))[0].state == "cancelled"
-    assert (await repo.profile(200))[1] == 0
 
 
-async def test_star_payment_verification_renewal_refund_and_expiration(services):
-    repo, _ = services
-    await repo.touch(300, None, "en", None)
-    await repo.touch(301, None, "en", None)
-    bot = AsyncMock()
-    payments = Payments(repo, bot)
-    await payments.invoice(300, "en")
-    payload = bot.create_invoice_link.call_args.kwargs["payload"]
-    price = repo.config.premium_stars
-    assert not await payments.approve(301, payload, "XTR", price, "checkout")
-    assert not await payments.approve(300, payload, "USD", price, "checkout")
-    assert not await payments.approve(300, payload, "XTR", price + 1, "checkout")
-    assert await payments.approve(300, payload, "XTR", price, "checkout")
-    assert await payments.approve(300, payload, "XTR", price, "checkout")
-    assert not await payments.approve(300, payload, "XTR", price, "new-checkout")
-    assert (await repo.profile(300))[0] is None
-    paid = now()
-    data = SuccessfulPayment(
-        currency="XTR",
-        total_amount=price,
-        invoice_payload=payload,
-        is_recurring=True,
-        is_first_recurring=True,
-        telegram_payment_charge_id="initial",
-        provider_payment_charge_id="",
-        subscription_expiration_date=int((paid + timedelta(days=30)).timestamp()),
-    )
-    assert await payments.accept(300, data, paid)
-    assert not await payments.accept(300, data, paid)
-    assert (await repo.profile(300))[0] is not None
-    next_charge = data.model_copy(
-        update={
-            "is_first_recurring": False,
-            "telegram_payment_charge_id": "renewal",
-            "subscription_expiration_date": int((paid + timedelta(days=60)).timestamp()),
-        }
-    )
-    assert await payments.accept(300, next_charge, paid + timedelta(days=30))
-    await payments.refund(909, "renewal")
-    assert len(await payments.history(300)) == 2
-    assert (await repo.profile(300))[0] < paid + timedelta(days=31)
-    async with repo.sessions.begin() as db:
-        current = await db.scalar(select(Subscription))
-        current.expires_at = now() - timedelta(seconds=1)
-    assert (await repo.profile(300))[0] is None
-
-
-async def test_rate_limit_and_exclusive_lock(services):
+async def test_exclusive_lock(services):
     _, queue = services
-    await queue.rate("bucket", 1)
-    with pytest.raises(Failure) as limited:
-        await queue.rate("bucket", 1)
-    assert limited.value.code == Code.RATE
     async with queue.lock("same", 5) as first:
         async with queue.lock("same", 5) as second:
             assert first and not second
@@ -201,15 +125,15 @@ async def test_deferred_capacity_keeps_attempt_and_expired_jobs_stop(services, m
     from unmarked.worker import Worker
 
     repo, queue = services
-    await repo.touch(306, None, "en", None)
+    await repo.touch(306, None, "en")
     job = await repo.submit(306, normalize(SHORT), None)
     claimed = await repo.claim(job.id, "fixture")
     assert claimed and claimed.attempt == 1
     due = await repo.retry(job.id, "fixture", 10, deferred=True)
     assert due
-    await queue.schedule(job.id, False, time() - 1)
+    await queue.schedule(job.id, time() - 1)
     await queue.promote_due()
-    assert await queue.next(False) == job.id
+    assert await queue.next() == job.id
     async with repo.sessions.begin() as db:
         pending = await db.get_one(Job, job.id)
         assert pending.attempt == 0
@@ -230,12 +154,12 @@ async def test_deadline_sweep_expires_unstarted_jobs_and_leaves_active_jobs(serv
     from time import time
 
     repo, queue = services
-    await repo.touch(307, None, "uz", None)
-    await repo.touch(308, None, "en", None)
+    await repo.touch(307, None, "uz")
+    await repo.touch(308, None, "en")
     expired = await repo.submit(307, normalize(SHORT), None)
     waiting = await repo.submit(308, normalize(SHORT), None)
-    await queue.publish(waiting.id, False)
-    await queue.schedule(expired.id, False, time() - 1)
+    await queue.publish(waiting.id)
+    await queue.schedule(expired.id, time() - 1)
     async with repo.sessions.begin() as db:
         row = await db.get_one(Job, expired.id)
         row.deadline_at = now() - timedelta(seconds=1)
@@ -244,8 +168,8 @@ async def test_deadline_sweep_expires_unstarted_jobs_and_leaves_active_jobs(serv
     assert [(job.id, lang, job.state) for job, lang in timed_out] == [(expired.id, "uz", "failed")]
     await queue.discard([job.id for job, _ in timed_out])
     await queue.promote_due()
-    assert await queue.next(False) == waiting.id
-    assert await queue.counts() == (0, 0)
+    assert await queue.next() == waiting.id
+    assert await queue.counts() == 0
 
 
 async def test_worker_reuses_file_id_and_recovers_stale_cache(services, monkeypatch):
@@ -265,7 +189,7 @@ async def test_worker_reuses_file_id_and_recovers_stale_cache(services, monkeypa
     )
     link = normalize(SHORT)
     for user in (301, 302, 303):
-        await repo.touch(user, None, "en", None)
+        await repo.touch(user, None, "en")
     async with ClientSession() as http:
         monkeypatch.setattr(http, "delete", MagicMock())
         worker = Worker(repo.config, repo, queue, bot, http)
@@ -297,7 +221,7 @@ async def test_worker_reuses_file_id_and_recovers_stale_cache(services, monkeypa
         assert (await db.get_one(History, job3.id)).outcome == "success"
 
 
-async def test_dispatcher_welcome_referral_and_admin_access(services, monkeypatch):
+async def test_dispatcher_welcome_legacy_start_and_admin_access(services, monkeypatch):
     from aiogram import Bot
     from aiogram.methods import SendMessage
     from aiogram.types import Update
@@ -310,7 +234,7 @@ async def test_dispatcher_welcome_referral_and_admin_access(services, monkeypatc
     calls = AsyncMock(return_value=None)
     monkeypatch.setattr(bot.session, "make_request", calls)
     dp = dispatcher(repo.config, repo, queue, bot)
-    await repo.touch(700, None, "en", None)
+    await repo.touch(700, None, "en")
 
     def update(update_id, user, command, code):
         return Update.model_validate(
@@ -331,7 +255,6 @@ async def test_dispatcher_welcome_referral_and_admin_access(services, monkeypatc
         await dp.feed_update(bot, update(1, 701, "/start r_700", "uz"))
         method = calls.call_args.args[1]
         assert isinstance(method, SendMessage) and tr("ru", "start") in (method.text or "")
-        assert await repo.referral_stats(700) == (1, 0)
         count = calls.await_count
         await dp.feed_update(bot, update(2, 701, "/admin", "uz"))
         assert calls.await_count == count
@@ -350,7 +273,7 @@ async def telegram_ui(services, monkeypatch):
     from aiogram.exceptions import TelegramBadRequest
     from aiogram.methods import (
         AnswerCallbackQuery,
-        CreateInvoiceLink,
+        AnswerPreCheckoutQuery,
         DeleteMessage,
         EditMessageCaption,
         EditMessageMedia,
@@ -385,9 +308,7 @@ async def telegram_ui(services, monkeypatch):
         calls.append(method)
         if isinstance(method, GetMe):
             return User(id=bot.id, is_bot=True, first_name="Unmarked Robot", username="fixture_bot")
-        if isinstance(method, CreateInvoiceLink):
-            return "https://t.me/$test-invoice"
-        if isinstance(method, AnswerCallbackQuery):
+        if isinstance(method, (AnswerCallbackQuery, AnswerPreCheckoutQuery)):
             return True
         if isinstance(method, DeleteMessage):
             messages.pop((method.chat_id, method.message_id), None)
@@ -484,25 +405,19 @@ async def test_russian_navigation_and_admin_panels_edit_in_place(services, teleg
         "n:help": "Как пользоваться",
         "n:terms": "Условия",
         "n:privacy": "Конфиденциальность",
-        "n:profile": "Мой профиль",
+        "n:profile": "О загрузках",
         "n:settings": "Настройки",
         "n:language": "Язык интерфейса",
-        "n:referral": "Пригласить друга",
         "n:support": "Поддержка",
-        "n:paysupport": "Помощь с оплатой",
-        "n:premium": "Premium",
-        "p:history": "История платежей",
-        "p:buy": "Купить Premium",
     }
     for data, heading in sections.items():
         assert await ui.feed(user, data=data, message_id=mid) == mid
         assert ui.messages[user, mid]["text"].startswith(f"<b>{heading}")
         assert "n:home" in ui.buttons(user, mid)
-    assert "https://t.me/$test-invoice" in ui.buttons(user, mid)
     await ui.feed(user, data="l:en", message_id=mid)
     assert await repo.language(user) == "en"
     await ui.feed(user, data="n:home", message_id=mid)
-    assert "Send a link" in ui.messages[user, mid]["text"]
+    assert "Send a public link" in ui.messages[user, mid]["text"]
     await ui.feed(user, data="l:ru", message_id=mid)
     assert "Русский ✓" == ui.buttons(user, mid)["l:ru"]
     await ui.feed(user, data="invalid", message_id=mid)
@@ -510,7 +425,7 @@ async def test_russian_navigation_and_admin_panels_edit_in_place(services, teleg
     assert sum(isinstance(call, SendMessage) for call in ui.calls) == 1
 
     admin = await ui.feed(909, "/admin")
-    for name in ("stats", "errors", "platforms", "server", "find", "limits", "ad", "broadcast", "refund"):
+    for name in ("stats", "errors", "platforms", "server", "find", "broadcast"):
         assert await ui.feed(909, data=f"a:{name}", message_id=admin) == admin
         assert "a:home" in ui.buttons(909, admin)
     await ui.feed(909, data="a:maintenance", message_id=admin)
@@ -526,6 +441,39 @@ async def test_russian_navigation_and_admin_panels_edit_in_place(services, teleg
     assert ui.messages[909, admin]["text"].startswith("<b>Unmarked Robot</b>")
 
 
+async def test_new_chat_can_send_a_burst_and_legacy_invoices_are_declined(services, telegram_ui):
+    from aiogram.methods import AnswerPreCheckoutQuery
+    from aiogram.types import Update
+
+    from unmarked.models import User
+
+    repo, queue = services
+    ui = telegram_ui
+    for index in range(12):
+        mid = await ui.feed(813, f"https://www.instagram.com/p/Example_{index}/")
+        assert next(iter(ui.buttons(813, mid))).startswith("c:")
+    assert await queue.counts() == 12
+    update = Update.model_validate(
+        {
+            "update_id": 999,
+            "pre_checkout_query": {
+                "id": "old-invoice",
+                "from": {"id": 814, "is_bot": False, "first_name": "Fixture"},
+                "currency": "XTR",
+                "total_amount": 150,
+                "invoice_payload": "old-invoice",
+            },
+        },
+        context={"bot": ui.bot},
+    )
+    await ui.dp.feed_update(ui.bot, update)
+    reply = ui.calls[-1]
+    assert isinstance(reply, AnswerPreCheckoutQuery) and not reply.ok
+    assert "бесплатны" in reply.error_message
+    async with repo.sessions() as db:
+        assert await db.get(User, 814) is None
+
+
 async def test_youtube_preview_video_audio_cache_and_cancellation(services, telegram_ui, monkeypatch):
     from aiogram.methods import (
         AnswerCallbackQuery,
@@ -539,7 +487,6 @@ async def test_youtube_preview_video_audio_cache_and_cancellation(services, tele
     from unmarked.worker import Worker
 
     repo, queue = services
-    repo.config.free_daily = 2
     ui = telegram_ui
     inspect = {
         "media_id": "youtube-fixture",
@@ -571,7 +518,7 @@ async def test_youtube_preview_video_audio_cache_and_cancellation(services, tele
         first = await ui.feed(820, FIRST)
         token = next(iter(ui.buttons(820, first)))[2:]
         assert (await repo.job(token)).output == "inspect"
-        assert await queue.next(False) == token
+        assert await queue.next() == token
         await worker.run_one(token)
         assert getattr(ui.calls[-1], "message_id") == first and isinstance(ui.calls[-1], EditMessageMedia)
         assert "&lt;Video &amp; audio&gt;" in ui.messages[820, first]["caption"]
@@ -584,34 +531,34 @@ async def test_youtube_preview_video_audio_cache_and_cancellation(services, tele
         assert (await repo.job(token)).state == "waiting"
         await ui.feed(820, data=f"f:{token}:360", message_id=first)
         assert isinstance(ui.calls[-1], EditMessageCaption)
-        assert await queue.next(False) == token
+        assert await queue.next() == token
         await worker.run_one(token)
         assert (820, first) not in ui.messages
         sent = next(call for call in ui.calls if isinstance(call, SendVideo))
         assert sent.caption == "Файл готов" and not isinstance(sent.video, str)
 
         warm = await ui.feed(821, FIRST)
-        second = await queue.next(False)
+        second = await queue.next()
         await worker.run_one(second)
         await ui.feed(821, data=f"f:{second}:360", message_id=warm)
-        assert await queue.next(False) == second
+        assert await queue.next() == second
         await worker.run_one(second)
         assert (821, warm) not in ui.messages and processor.await_count == 2
         assert [call.video for call in ui.calls if isinstance(call, SendVideo)][-1] == "video-id"
 
         audio = await ui.feed(822, FIRST)
-        third = await queue.next(False)
+        third = await queue.next()
         ui.options.reject_poster = True
         await worker.run_one(third)
         assert "text" in ui.messages[822, audio]
         await ui.feed(822, data=f"f:{third}:m4a", message_id=audio)
-        assert await queue.next(False) == third
+        assert await queue.next() == third
         await worker.run_one(third)
         assert any(isinstance(call, SendAudio) and call.caption == "Файл готов" for call in ui.calls)
         assert (822, audio) not in ui.messages
 
         cancelled = await ui.feed(823, FIRST)
-        fourth = await queue.next(False)
+        fourth = await queue.next()
         await ui.feed(823, data=f"c:{fourth}", message_id=cancelled)
         assert "Загрузка отменена" in ui.messages[823, cancelled]["text"]
         assert (await repo.job(fourth)).state == "cancelled"
@@ -619,7 +566,7 @@ async def test_youtube_preview_video_audio_cache_and_cancellation(services, tele
         assert processor.await_count == 3
 
         back = await ui.feed(824, FIRST)
-        last = await queue.next(False)
+        last = await queue.next()
         await worker.run_one(last)
         await ui.feed(824, data=f"h:{last}", message_id=back)
         assert "<b>Unmarked Robot</b>" in ui.messages[824, back]["text"]
@@ -630,7 +577,7 @@ async def test_youtube_preview_video_audio_cache_and_cancellation(services, tele
         )
         assert f"m:{token}" in ui.buttons(820, video_message)
         conversion = await ui.feed(820, data=f"m:{token}", message_id=video_message)
-        convert_job = await queue.next(False)
+        convert_job = await queue.next()
         assert (await repo.job(convert_job)).output == "mp3"
         await ui.feed(820, "/cancel")
         assert (await repo.job(convert_job)).state == "cancelled"
@@ -658,7 +605,7 @@ async def test_automatic_platform_delivery_has_no_format_confirmation(
     ui = telegram_ui
     user = 830
     message_id = await ui.feed(user, url)
-    token = await queue.next(False)
+    token = await queue.next()
     assert (await repo.job(token)).output == "auto"
     async with ClientSession() as session:
         monkeypatch.setattr(session, "delete", MagicMock())
@@ -700,7 +647,7 @@ async def test_failure_feedback_retry_and_lower_quality_reuse_the_status(service
         assert "Эта платформа не поддерживается" in ui.messages[user, mid]["text"]
         assert "n:help" in ui.buttons(user, mid)
         mid = await ui.feed(user, OTHER)
-        first = await queue.next(False)
+        first = await queue.next()
         await worker.run_one(first)
         assert f"r:{first}" in ui.buttons(user, mid)
         assert "Источник не ответил" in ui.messages[user, mid]["text"]
@@ -708,7 +655,7 @@ async def test_failure_feedback_retry_and_lower_quality_reuse_the_status(service
         await ui.feed(841, data=f"r:{first}", message_id=stranger)
         assert isinstance(ui.calls[-1], AnswerCallbackQuery) and ui.calls[-1].show_alert
         await ui.feed(user, data=f"r:{first}", message_id=mid)
-        repeated = await queue.next(False)
+        repeated = await queue.next()
         assert repeated != first and (await repo.job(repeated)).status_message == mid
         request.side_effect = Failure(Code.UNAVAILABLE)
         await worker.run_one(repeated)
@@ -717,7 +664,7 @@ async def test_failure_feedback_retry_and_lower_quality_reuse_the_status(service
 
         user = 842
         mid = await ui.feed(user, FIRST)
-        token = await queue.next(False)
+        token = await queue.next()
         request.side_effect = None
         request.return_value = {
             "media_id": "fixture",
@@ -726,13 +673,13 @@ async def test_failure_feedback_retry_and_lower_quality_reuse_the_status(service
         }
         await worker.run_one(token)
         await ui.feed(user, data=f"f:{token}:360", message_id=mid)
-        assert await queue.next(False) == token
+        assert await queue.next() == token
         request.side_effect = Failure(Code.SIZE)
         await worker.run_one(token)
-        assert "Лимит для одного файла" in ui.messages[user, mid]["text"]
+        assert "Ограничение Telegram на один файл" in ui.messages[user, mid]["text"]
         assert f"q:{token}" in ui.buttons(user, mid)
         await ui.feed(user, data=f"q:{token}", message_id=mid)
-        fresh = await queue.next(False)
+        fresh = await queue.next()
         chosen = await repo.job(fresh)
         assert chosen.output == "inspect" and chosen.status_message == mid
         request.side_effect = None
@@ -756,7 +703,7 @@ async def test_real_measured_progress_is_throttled_and_transitions_to_preparatio
     ui = telegram_ui
     user = 850
     message_id = await ui.feed(user, OTHER)
-    token = await queue.next(False)
+    token = await queue.next()
     job = await repo.job(token)
     monkeypatch.setattr(worker_module, "PROGRESS_INTERVAL", 0.015)
 
@@ -790,14 +737,14 @@ async def test_admission_and_cache_require_a_recent_check_for_the_same_source(se
         with pytest.raises(Failure) as denied:
             async with queue.admission(1):
                 pass
-        assert denied.value.code == Code.RATE
+        assert denied.value.code == Code.BUSY
     async with queue.admission(1):
-        await queue.publish("queued-fixture", False)
+        await queue.publish("queued-fixture")
     with pytest.raises(Failure):
         async with queue.admission(1):
             pass
-    assert await queue.next(True) == "queued-fixture"
-    await repo.touch(711, None, "en", None)
+    assert await queue.next() == "queued-fixture"
+    await repo.touch(711, None, "en")
     job = await repo.submit(711, normalize(SHORT), None)
     cache = DeliveryCache(queue.redis, repo)
     files = [{"id": "telegram-file", "kind": "video", "size": 700}]
@@ -805,7 +752,7 @@ async def test_admission_and_cache_require_a_recent_check_for_the_same_source(se
     assert not await cache.lookup(job)
     await repo.remember_media(job.url, "id")
     assert await cache.lookup(job) == ("id", files)
-    await repo.touch(712, None, "en", None)
+    await repo.touch(712, None, "en")
     under_review = await repo.submit(712, normalize(OTHER), None)
     assert not await cache.lookup(under_review)
     await queue.redis.delete(cache.request_key(job))

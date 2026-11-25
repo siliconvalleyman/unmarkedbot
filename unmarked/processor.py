@@ -14,11 +14,13 @@ from aiohttp import web
 
 from unmarked.config import MB, Config
 from unmarked.errors import Code, Failure
+from unmarked.formats import is_audio_output
 from unmarked.resources import Resources, headroom, resources
 from unmarked.urls import normalize
 
 ID = re.compile(r"^[0-9a-f]{32}$")
-OUTPUTS = {"inspect", "auto", "mp3", "m4a", "2160", "1440", "1080", "720", "480", "360"}
+OUTPUTS = {"inspect", "auto", "video"}
+RESOLUTION = re.compile(r"[1-9][0-9]{0,5}")
 
 
 def work_path(spool: Path, attempt: str) -> Path:
@@ -128,6 +130,8 @@ async def run_child(request: dict, path: Path, config: Config) -> dict:
                     return {"error": Code.DISK.value}
         if p.returncode:
             return {"error": Code.PROCESS.value}
+        if await asyncio.to_thread(disk_exceeded, path, request["budget"], config.disk_reserve_mb * MB):
+            return {"error": Code.DISK.value}
         return json.loads(output)
     except TimeoutError:
         return {"error": Code.TIMEOUT.value}
@@ -156,7 +160,13 @@ def make_app(config: Config) -> web.Application:
         path = work_path(spool, req.match_info["attempt"])
         data = await req.json()
         limit = data.get("limit")
-        if type(limit) is not int or not MB <= limit <= 2000 * MB or data.get("output") not in OUTPUTS:
+        output = data.get("output")
+        if (
+            type(limit) is not int
+            or not MB <= limit <= 2000 * MB
+            or not isinstance(output, str)
+            or not (output in OUTPUTS or is_audio_output(output) or RESOLUTION.fullmatch(output))
+        ):
             raise web.HTTPBadRequest()
         try:
             link = normalize(data.get("url", ""), config.extra_hosts)
@@ -173,14 +183,15 @@ def make_app(config: Config) -> web.Application:
             )
             sample = current
         if capacity.locked() or len(active) >= slot_limit:
-            return web.json_response({"error": Code.RATE.value})
+            return web.json_response({"error": Code.BUSY.value})
         async with capacity:
             budget = config.spool_budget_mb * MB // config.processor_concurrency
             disk = await asyncio.to_thread(shutil.disk_usage, spool)
-            if disk.free < config.disk_reserve_mb * MB + budget or limit * 3 > budget:
+            budget = min(budget, (disk.free - config.disk_reserve_mb * MB) // config.processor_concurrency)
+            if budget < 8 * MB:
                 return web.json_response({"error": Code.DISK.value})
             if len(active) >= slot_limit:
-                return web.json_response({"error": Code.RATE.value})
+                return web.json_response({"error": Code.BUSY.value})
             if path in active:
                 raise web.HTTPConflict()
             active.add(path)

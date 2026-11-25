@@ -9,11 +9,9 @@ from redis.exceptions import RedisError
 
 from unmarked.errors import Code, Failure
 
-FREE = "unmarked:queue:free"
-PREMIUM = "unmarked:queue:premium"
+READY = "unmarked:queue:ready"
 RESERVATIONS = "unmarked:queue:reservations"
-DELAYED_FREE = "unmarked:queue:delayed:free"
-DELAYED_PREMIUM = "unmarked:queue:delayed:premium"
+DELAYED = "unmarked:queue:delayed"
 
 
 class Queue:
@@ -29,16 +27,16 @@ class Queue:
             )
         )
 
-    async def publish(self, job_id: str, premium: bool) -> None:
-        await self.redis.zadd(PREMIUM if premium else FREE, {job_id: time()}, nx=True)
+    async def publish(self, job_id: str, ready_at: float | None = None) -> None:
+        await self.redis.zadd(READY, {job_id: time() if ready_at is None else ready_at}, nx=True)
 
-    async def schedule(self, job_id: str, premium: bool, ready_at: float) -> None:
-        await self.redis.zadd(DELAYED_PREMIUM if premium else DELAYED_FREE, {job_id: ready_at})
+    async def schedule(self, job_id: str, ready_at: float) -> None:
+        await self.redis.zadd(DELAYED, {job_id: ready_at})
 
     async def discard(self, job_ids: list[str]) -> None:
         if job_ids:
             async with self.redis.pipeline() as commands:
-                for key in (FREE, PREMIUM, DELAYED_FREE, DELAYED_PREMIUM):
+                for key in (READY, DELAYED):
                     commands.zrem(key, *job_ids)
                 await commands.execute()
 
@@ -47,66 +45,44 @@ class Queue:
             """
             local clock = redis.call('TIME')
             local now = tonumber(clock[1]) + tonumber(clock[2]) / 1000000
-            for i = 1, 2 do
-                local due = redis.call('ZRANGEBYSCORE', KEYS[i], '-inf', now, 'LIMIT', 0, 128)
-                for _, id in ipairs(due) do
-                    redis.call('ZADD', KEYS[i + 2], 'NX', now, id)
-                    redis.call('ZREM', KEYS[i], id)
-                end
+            local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'WITHSCORES', 'LIMIT', 0, 128)
+            for i = 1, #due, 2 do
+                redis.call('ZADD', KEYS[2], 'NX', due[i + 1], due[i])
+                redis.call('ZREM', KEYS[1], due[i])
             end
             """,
-            4,
-            DELAYED_FREE,
-            DELAYED_PREMIUM,
-            FREE,
-            PREMIUM,
+            2,
+            DELAYED,
+            READY,
         )
 
-    async def publish_batch(self, jobs: list[tuple[str, bool]]) -> None:
-        stamp = time()
-        free = {job_id: stamp for job_id, premium in jobs if not premium}
-        paid = {job_id: stamp for job_id, premium in jobs if premium}
-        async with self.redis.pipeline(transaction=False) as commands:
-            if free:
-                commands.execute_command("ZADD", FREE, "NX", *(v for key in free for v in (stamp, key)))
-            if paid:
-                commands.execute_command("ZADD", PREMIUM, "NX", *(v for key in paid for v in (stamp, key)))
-            if free or paid:
-                await commands.execute()
+    async def publish_batch(self, jobs: dict[str, float]) -> None:
+        if jobs:
+            await self.redis.zadd(READY, jobs, nx=True)
 
     @asynccontextmanager
-    async def admission(self, limit: int, *, platform: str = "", platform_limit: int = 0):
+    async def admission(self, limit: int):
         reservation = uuid4().hex
         if not await self.redis.eval(
             """
             local clock = redis.call('TIME')
             local now = tonumber(clock[1])
-            if tonumber(ARGV[3]) > 0 then
-                local rate = redis.call('INCR', KEYS[6])
-                if rate == 1 then redis.call('EXPIRE', KEYS[6], 60) end
-                if rate > tonumber(ARGV[3]) then return 0 end
-            end
             redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
             local pending = redis.call('ZCARD', KEYS[1]) + redis.call('ZCARD', KEYS[2])
-                            + redis.call('ZCARD', KEYS[3]) + redis.call('ZCARD', KEYS[4])
-                            + redis.call('ZCARD', KEYS[5])
+                            + redis.call('ZCARD', KEYS[3])
             if pending >= tonumber(ARGV[1]) then return 0 end
             redis.call('ZADD', KEYS[3], now + 120, ARGV[2])
             redis.call('EXPIRE', KEYS[3], 121)
             return 1
             """,
-            6,
-            FREE,
-            PREMIUM,
+            3,
+            READY,
+            DELAYED,
             RESERVATIONS,
-            DELAYED_FREE,
-            DELAYED_PREMIUM,
-            f"unmarked:rate:platform:{platform}",
             limit,
             reservation,
-            platform_limit,
         ):
-            raise Failure(Code.RATE)
+            raise Failure(Code.BUSY)
         try:
             yield
         finally:
@@ -131,28 +107,16 @@ class Queue:
         if delay:
             await asyncio.sleep(delay / 1_000_000)
 
-    async def next(self, premium_first: bool) -> str | None:
-        keys = (PREMIUM, FREE) if premium_first else (FREE, PREMIUM)
-        entry = await self.redis.bzpopmin(keys, timeout=3)
+    async def next(self) -> str | None:
+        entry = await self.redis.bzpopmin(READY, timeout=3)
         return str(entry[1]) if entry else None
 
-    async def counts(self) -> tuple[int, int]:
-        first, second = await asyncio.gather(self.redis.zcard(FREE), self.redis.zcard(PREMIUM))
-        return int(first), int(second)
-
-    async def rate(self, key: str, limit: int, seconds: int = 60) -> None:
-        count = await self.redis.eval(
-            """
-            local value = redis.call('INCR', KEYS[1])
-            if value == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
-            return value
-            """,
-            1,
-            f"unmarked:rate:{key}",
-            seconds,
-        )
-        if count > limit:
-            raise Failure(Code.RATE)
+    async def counts(self) -> int:
+        async with self.redis.pipeline(transaction=False) as commands:
+            commands.zcard(READY)
+            commands.zcard(DELAYED)
+            counts = await commands.execute()
+        return sum(counts)
 
     @asynccontextmanager
     async def lock(self, key: str, ttl: int):

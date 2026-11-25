@@ -6,11 +6,12 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 
 from unmarked.errors import RETRYABLE, Code
+from unmarked.formats import is_audio_output
 from unmarked.i18n import LANGUAGES, tr
 
 BRAND = "Unmarked Robot"
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
-REFORMAT = {Code.SIZE, Code.FORMAT}
+REFORMAT = {Code.SIZE, Code.FORMAT, Code.DISK}
 
 
 def button(label: str, action: str) -> InlineKeyboardButton:
@@ -78,8 +79,7 @@ def home(lang: str) -> Screen:
         tr(lang, "start"),
         [
             [action(lang, "help_title", "n:help")],
-            [action(lang, "profile_title", "n:profile"), action(lang, "premium_title", "n:premium")],
-            [action(lang, "settings", "n:settings")],
+            [action(lang, "profile_title", "n:profile"), action(lang, "settings", "n:settings")],
         ],
     )
 
@@ -89,7 +89,7 @@ def settings(lang: str) -> Screen:
         tr(lang, "settings"),
         rows=[
             [action(lang, "language_title", "n:language")],
-            [action(lang, "referral_title", "n:referral"), action(lang, "support_title", "n:support")],
+            [action(lang, "support_title", "n:support")],
             *navigation(lang),
         ],
     )
@@ -125,7 +125,7 @@ def download_error(
         rows.append([action(lang, "retry_button", f"r:{job_id}")])
     if code in (Code.PLATFORM, Code.URL):
         rows.append([action(lang, "help_title", "n:help")])
-    if code in (Code.LIMIT, Code.SIZE):
+    if code is Code.SIZE:
         rows.append([action(lang, "profile_title", "n:profile")])
     title = tr(lang, Code.CANCELLED if code is Code.CANCELLED else "error_title")
     body = tr(lang, "menu_hint" if code is Code.CANCELLED else code)
@@ -135,10 +135,15 @@ def download_error(
 
 
 def retry_actions(code: Code, *, can_choose: bool, partial: bool) -> tuple[bool, bool]:
-    return code in RETRYABLE and not partial, code in REFORMAT and can_choose and not partial
+    return (
+        code != Code.RATE and code in RETRYABLE and not partial,
+        code in REFORMAT and can_choose and not partial,
+    )
 
 
-def format_screen(lang: str, job_id: str, title: str, duration: int, choices: list[dict]) -> Screen:
+def format_screen(
+    lang: str, job_id: str, title: str, duration: int, choices: list[dict], upload_bytes: int
+) -> Screen:
     video: list[InlineKeyboardButton] = []
     audio: list[InlineKeyboardButton] = []
     seen = set()
@@ -146,10 +151,13 @@ def format_screen(lang: str, job_id: str, title: str, duration: int, choices: li
         key = choice["key"]
         if key in seen:
             continue
-        if key in ("mp3", "m4a"):
-            audio.append(button(key.upper(), f"f:{job_id}:{key}"))
-        elif key.isascii() and key.isdecimal():
-            label = f"{key}p"
+        if is_audio_output(key):
+            label = tr(lang, "original_audio") if key == "original" else key.removeprefix("a-").upper()
+            if key == "original" and (codec := choice.get("codec")) and codec.isalnum() and len(codec) <= 10:
+                label += f" · {codec.upper()}"
+            audio.append(button(label, f"f:{job_id}:{key}"))
+        elif key == "video" or (key.isascii() and key.isdecimal()):
+            label = tr(lang, "video") if key == "video" else f"{key}p"
             if size := choice.get("size"):
                 amount = f"{max(size / 1_000_000, 0.1):.1f}".rstrip("0").rstrip(".")
                 if lang == "ru":
@@ -158,12 +166,19 @@ def format_screen(lang: str, job_id: str, title: str, duration: int, choices: li
             video.append(button(label, f"f:{job_id}:{key}"))
         seen.add(key)
     rows = [video[index : index + 2] for index in range(0, len(video), 2)]
-    if audio:
-        rows.append(audio)
+    rows.extend(audio[index : index + 2] for index in range(0, len(audio), 2))
     rows.append([action(lang, "cancel", f"c:{job_id}"), action(lang, "main_menu", f"h:{job_id}")])
     minutes, seconds = divmod(duration, 60)
     hours, minutes = divmod(minutes, 60)
     timestamp = f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
     hint = "choose" if video and audio else "quality" if video else "audio_title"
-    body = "\n\n".join(part for part in (timestamp if duration else "", tr(lang, hint)) if part)
-    return screen(title or tr(lang, hint), body if title or duration else "", rows)
+    body = "\n\n".join(
+        part
+        for part in (
+            timestamp if duration else "",
+            tr(lang, hint),
+            tr(lang, "file_limit", size=upload_bytes // 1_000_000),
+        )
+        if part
+    )
+    return screen(title or tr(lang, "quality"), body, rows)

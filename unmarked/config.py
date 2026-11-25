@@ -21,15 +21,6 @@ class Config(BaseSettings):
     redis_url: str = Field(default="redis://127.0.0.1:6379/0", repr=False)
     admin_ids: str = ""
     support_contact: str = ""
-    free_daily: int = Field(5, ge=0, le=10000)
-    premium_daily: int = Field(50, ge=1, le=10000)
-    free_file_mb: int = Field(25, ge=1, le=2000)
-    premium_file_mb: int = Field(49, ge=1, le=2000)
-    premium_stars: int = Field(150, ge=1, le=10000)
-    referral_credits: int = Field(3, ge=0, le=10000)
-    referral_downloads: int = Field(2, ge=1, le=10000)
-    user_per_minute: int = Field(8, ge=1)
-    platform_per_minute: int = Field(60, ge=1)
     max_links: int = Field(5, ge=1, le=20)
     max_attachments: int = Field(10, ge=1, le=30)
     worker_concurrency: int = Field(3, ge=1, le=32)
@@ -69,8 +60,6 @@ class Config(BaseSettings):
 
     @model_validator(mode="after")
     def validate_configuration(self):
-        if self.free_file_mb > self.premium_file_mb or self.free_daily > self.premium_daily:
-            raise ValueError("FREE limits must be at or below PREMIUM limits")
         if self.webhook_url and (
             not self.webhook_url.startswith("https://") or len(self.webhook_secret) < 24
         ):
@@ -87,9 +76,9 @@ class Config(BaseSettings):
     def extra_hosts(self) -> tuple[str, ...]:
         return tuple(part.lower().strip() for part in self.generic_hosts.split(",") if part.strip())
 
-    def file_bytes(self, premium: bool) -> int:
-        limit = self.premium_file_mb if premium else self.free_file_mb
-        return min(limit, 2000 if self.bot_api_url else 50) * MB
+    @property
+    def upload_bytes(self) -> int:
+        return (2000 if self.bot_api_url else 50) * MB
 
     @property
     def lease_seconds(self) -> int:

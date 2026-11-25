@@ -17,7 +17,7 @@ from unmarked.config import Config
 from unmarked.errors import Code, Failure
 from unmarked.interface import Screen
 
-FILE_NAME = re.compile(r"^(?:media-\d+\.(?:mp4|jpg|m4a|mp3)|thumb-\d+\.jpg|poster\.jpg|progress)$")
+FILE_NAME = re.compile(r"^(?:media-\d+\.(?:mp4|jpg|m4a|mp3|mka)|thumb-\d+\.jpg|poster\.jpg|progress)$")
 MEDIA_METHODS = {SendAudio: "audio", SendDocument: "document", SendPhoto: "photo", SendVideo: "video"}
 STATUS_TIMEOUT = 0.8
 

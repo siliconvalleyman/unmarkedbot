@@ -71,7 +71,7 @@ def test_long_form_selection_reuses_the_inspection(monkeypatch, tmp_path):
                 ],
             }
 
-    def download(downloader, info, mode, work, index, limit):
+    def download(downloader, info, mode, work, index, limit, budget):
         assert mode == "360"
         assert info["formats"][0]["format_id"] == "18"
         return {"kind": "video"}

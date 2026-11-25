@@ -9,7 +9,7 @@ from gallery_dl import config as gallery_config
 from gallery_dl import exception, extractor
 from gallery_dl.extractor.message import Message
 
-from unmarked.errors import Code, Failure
+from unmarked.errors import Code, Failure, provider_rate
 from unmarked.urls import ADAPTERS, Link, host_matches, http_parts, normalize
 
 POST_EXTRACTORS = {
@@ -82,7 +82,7 @@ def resolve_link(source: Link, session: requests.Session, extra: tuple[str, ...]
                     continue
                 raise Failure(Code.RESTRICTED)
             if response.status_code == 429:
-                raise Failure(Code.RATE)
+                raise provider_rate(response.headers.get("Retry-After", ""))
             if response.status_code in (401, 403):
                 raise Failure(Code.RESTRICTED)
             break
@@ -136,7 +136,7 @@ def gallery_items(link: Link, proxy: str, count: int) -> list[Attachment]:
                     break
     except exception.HttpError as exc:
         if exc.status == 429:
-            raise Failure(Code.RATE) from exc
+            raise provider_rate(getattr(exc.response, "headers", {}).get("Retry-After", "")) from exc
         if exc.status in (401, 403) or isinstance(exc, exception.ChallengeError):
             raise Failure(Code.RESTRICTED) from exc
         return []
@@ -175,6 +175,8 @@ def threads_items(link: Link, session: requests.Session, count: int) -> list[Att
     if not match:
         return []
     with session.get(link.url, stream=True, allow_redirects=False, timeout=12) as response:
+        if response.status_code == 429:
+            raise provider_rate(response.headers.get("Retry-After", ""))
         if response.status_code != 200:
             return []
         buf = bytearray()

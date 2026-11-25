@@ -18,7 +18,6 @@ from aiogram.types import (
     BotCommand,
     BotCommandScopeChat,
     CallbackQuery,
-    InlineKeyboardButton,
     Message,
     PreCheckoutQuery,
     TelegramObject,
@@ -46,14 +45,12 @@ from unmarked.interface import (
     settings,
 )
 from unmarked.metrics import Metrics
-from unmarked.payments import Payments
 from unmarked.queue import Queue
 from unmarked.repository import Repository
 from unmarked.telegram_io import bot_for, erase, status
 from unmarked.urls import Link, Mode, find_links, normalize
 
 ID = re.compile(r"^[0-9a-f]{32}$")
-REFERRAL = re.compile(r"^/start(?:@[A-Za-z0-9_]+)?\s+r_([1-9]\d{0,18})$")
 router = Router(name="users")
 router.message.filter(F.chat.type == "private")
 
@@ -66,10 +63,12 @@ class Accounts(BaseMiddleware):
         data: dict[str, Any],
     ) -> Any:
         update = event if isinstance(event, Update) else data.get("event_update")
+        if isinstance(update, Update) and update.pre_checkout_query:
+            return await handler(event, data)
         user = data.get("event_from_user")
         if user is None:
             if isinstance(update, Update):
-                source = update.message or update.callback_query or update.pre_checkout_query
+                source = update.message or update.callback_query
                 user = source.from_user if source else None
         if user is None:
             return await handler(event, data)
@@ -82,26 +81,18 @@ class Accounts(BaseMiddleware):
             and (not isinstance(callback.message, Message) or callback.message.chat.id != user.id)
         ):
             return None
-        checkout = update.pre_checkout_query if isinstance(update, Update) else None
-        critical = bool(message and (message.successful_payment or message.refunded_payment))
         lang = "ru"
         data["lang"] = lang
         data["arrived_at"] = perf_counter()
         try:
-            referred = REFERRAL.fullmatch(message.text or "") if message else None
-            inviter = int(referred[1]) if referred and int(referred[1]) <= 2**63 - 1 else None
-            data["lang"] = lang = await data["repo"].touch(user.id, user.username, lang, inviter)
+            data["lang"] = lang = await data["repo"].touch(user.id, user.username, lang)
             return await handler(event, data)
         except Failure as exc:
             code = exc.code
         except (SQLAlchemyError, RedisError, TelegramAPIError, OSError, TimeoutError) as exc:
-            if critical:
-                raise
             log.warning("bot_dependency_%s", type(exc).__name__)
             code = Code.SERVICE
-        if checkout:
-            await checkout.answer(ok=False, error_message=tr(lang, "payment_error"))
-        elif message:
+        if message:
             with contextlib.suppress(TelegramAPIError):
                 await download_error(lang, code).send(message)
         elif callback:
@@ -117,23 +108,10 @@ async def start(message: Message, lang: str, state: FSMContext, config: Config):
     await home(lang).send(message)
 
 
-SECTIONS = (
-    "help",
-    "terms",
-    "privacy",
-    "support",
-    "paysupport",
-    "language",
-    "profile",
-    "referral",
-    "premium",
-    "settings",
-)
+SECTIONS = ("help", "terms", "privacy", "support", "language", "profile", "settings")
 
 
-async def section(
-    name: str, user_id: int, lang: str, config: Config, repo: Repository, payments: Payments, bot: Bot
-) -> Screen:
+def section(name: str, lang: str, config: Config) -> Screen:
     if name == "home":
         return home(lang)
     if name == "settings":
@@ -141,42 +119,15 @@ async def section(
     if name == "language":
         return languages(lang)
     if name == "profile":
-        until, used, limit, credits = await repo.profile(user_id)
-        tier = (
-            tr(lang, "free_tier")
-            if not until
-            else "Premium · " + tr(lang, "until", date=f"{until:%d.%m.%Y %H:%M}")
-        )
         return screen(
             tr(lang, "profile_title"),
-            tr(lang, name, tier=tier, used=used, limit=limit, credits=credits),
-            [[action(lang, "premium_title", "n:premium")], *navigation(lang)],
+            tr(lang, "profile", size=config.upload_bytes // 1_000_000),
+            navigation(lang),
         )
-    if name == "referral":
-        total, paid = await repo.referral_stats(user_id)
-        me = await bot.me()
-        body = tr(
-            lang,
-            name,
-            link=f"https://t.me/{me.username}?start=r_{user_id}",
-            total=total,
-            paid=paid,
-            reward=config.referral_credits,
-            minimum=config.referral_downloads,
-        )
-        return screen(tr(lang, "referral_title"), body, navigation(lang, "settings"))
-    if name == "premium":
-        return await premium_screen(lang, user_id, repo, config, payments)
-    if name in ("support", "paysupport"):
+    if name == "support":
         contact = config.support_contact
-        key = "pay_support" if name == "paysupport" else "support"
-        body = tr(lang, key, contact=contact) if contact else tr(lang, "no_support")
-        rows = [[action(lang, "paysupport_title", "n:paysupport")]] if name == "support" else []
-        return screen(
-            tr(lang, name + "_title"),
-            body,
-            rows + navigation(lang, "settings" if name == "support" else "support"),
-        )
+        body = tr(lang, "support", contact=contact) if contact else tr(lang, "no_support")
+        return screen(tr(lang, "support_title"), body, navigation(lang, "settings"))
     rows = (
         [[action(lang, "terms_title", "n:terms")], [action(lang, "privacy_title", "n:privacy")]]
         if name == "help"
@@ -190,11 +141,9 @@ async def section(
 
 
 @router.message(Command(*SECTIONS))
-async def information(
-    message: Message, command, lang: str, config: Config, repo: Repository, payments: Payments, bot: Bot
-):
+async def information(message: Message, command, lang: str, config: Config):
     assert message.from_user
-    view = await section(command.command, message.from_user.id, lang, config, repo, payments, bot)
+    view = section(command.command, lang, config)
     await view.send(message)
 
 
@@ -207,135 +156,19 @@ async def show_on(message: Message, bot: Bot, view: Screen) -> None:
 
 
 @router.callback_query(F.data.startswith("n:"))
-async def navigate(
-    query: CallbackQuery, lang: str, config: Config, repo: Repository, payments: Payments, bot: Bot
-):
+async def navigate(query: CallbackQuery, lang: str, config: Config, bot: Bot):
     assert isinstance(query.message, Message)
     name = (query.data or "")[2:]
     if name not in (*SECTIONS, "home"):
         raise Failure(Code.EXPIRED)
-    view = await section(name, query.from_user.id, lang, config, repo, payments, bot)
+    view = section(name, lang, config)
     await query.answer()
     await show_on(query.message, bot, view)
 
 
-async def premium_screen(
-    lang: str, user_id: int, repo: Repository, config: Config, payments: Payments
-) -> Screen:
-    plans = await payments.subscriptions(user_id)
-    tier, *_ = await repo.profile(user_id)
-    caption = tr(
-        lang,
-        "premium",
-        price=await repo.get_setting("premium_stars"),
-        limit=await repo.get_setting("premium_daily"),
-        size=config.file_bytes(True) // 1_000_000,
-    )
-    if tier:
-        caption += "\n\n" + tr(lang, "until", date=tier.strftime("%d.%m.%Y %H:%M"))
-    rows = [[action(lang, "history", "p:history")]]
-    if not plans:
-        rows.insert(0, [action(lang, "buy", "p:buy")])
-    for plan in plans[:5]:
-        mode = "off" if plan.auto_renew else "on"
-        rows.insert(0, [action(lang, "renew_" + mode, f"p:{mode}:{plan.invoice_id}")])
-    return screen(tr(lang, "premium_title"), caption, rows + navigation(lang))
-
-
-@router.callback_query(F.data.startswith("p:"))
-async def premium_action(
-    query: CallbackQuery,
-    lang: str,
-    payments: Payments,
-    queue: Queue,
-    repo: Repository,
-    config: Config,
-    bot: Bot,
-):
-    assert isinstance(query.message, Message)
-    user = query.from_user.id
-    selection = (query.data or "")[2:]
-    await queue.rate(f"payment:{user}", 8)
-    if selection == "buy":
-        url = await payments.invoice(user, lang)
-        await query.answer()
-        view = screen(
-            tr(lang, "buy"),
-            tr(lang, "invoice_ready"),
-            [[InlineKeyboardButton(text=tr(lang, "open_invoice"), url=url)], *navigation(lang, "premium")],
-        )
-    elif selection == "history" or selection.startswith("history:"):
-        history = await payments.history(user)
-        page_text = selection.partition(":")[2]
-        if page_text and page_text not in ("0", "1", "2", "3"):
-            raise Failure(Code.EXPIRED)
-        page = int(page_text or "0")
-        if page and page * 5 >= len(history):
-            raise Failure(Code.EXPIRED)
-        await query.answer()
-        caption = "\n\n".join(
-            tr(
-                lang,
-                "payment_row",
-                date=f"{item.created_at:%d.%m.%Y}",
-                amount=item.amount,
-                state=tr(lang, "refunded" if item.refunded_at else "paid"),
-                charge=item.charge_id,
-            )
-            for item in history[page * 5 : (page + 1) * 5]
-        )
-        pages = []
-        if page:
-            pages.append(action(lang, "previous_page", f"p:history:{page - 1}"))
-        if (page + 1) * 5 < len(history):
-            pages.append(action(lang, "next_page", f"p:history:{page + 1}"))
-        rows = ([pages] if pages else []) + navigation(lang, "premium")
-        view = screen(tr(lang, "history"), caption or tr(lang, "no_payments"), rows)
-    elif selection.startswith(("on:", "off:")):
-        mode, _, invoice_id = selection.partition(":")
-        if not ID.fullmatch(invoice_id):
-            raise Failure(Code.EXPIRED)
-        await payments.renew(user, invoice_id, mode == "on")
-        await query.answer(tr(lang, "renew_changed"))
-        view = await premium_screen(lang, user, repo, config, payments)
-    else:
-        raise Failure(Code.EXPIRED)
-    await show_on(query.message, bot, view)
-
-
 @router.pre_checkout_query()
-async def pre_checkout(query: PreCheckoutQuery, lang: str, payments: Payments):
-    async with asyncio.timeout(8):
-        ok = await payments.approve(
-            query.from_user.id, query.invoice_payload, query.currency, query.total_amount, query.id
-        )
-    await query.answer(ok=ok, error_message=None if ok else tr(lang, "payment_error"))
-
-
-@router.message(F.successful_payment)
-async def successful_payment(message: Message, lang: str, payments: Payments):
-    assert message.successful_payment and message.from_user
-    try:
-        changed = await payments.accept(message.from_user.id, message.successful_payment, message.date)
-        if changed:
-            with contextlib.suppress(TelegramAPIError):
-                await message.answer(tr(lang, "payment_ok"))
-    except Failure:
-        log.warning("payment_verification_rejected")
-        await message.answer(tr(lang, "payment_error"))
-
-
-@router.message(F.refunded_payment)
-async def refunded_payment(message: Message, payments: Payments):
-    assert message.refunded_payment
-    refund = message.refunded_payment
-    if refund.currency == "XTR":
-        await payments.external_refund(
-            message.chat.id,
-            refund.telegram_payment_charge_id,
-            refund.total_amount,
-            refund.invoice_payload,
-        )
+async def decline_legacy_checkout(query: PreCheckoutQuery):
+    await query.answer(ok=False, error_message=tr("ru", "legacy_checkout"))
 
 
 @router.callback_query(F.data.startswith("l:"))
@@ -368,7 +201,7 @@ async def cancel(message: Message, bot: Bot, state: FSMContext, lang: str, repo:
 
 async def publish(queue: Queue, job) -> None:
     try:
-        await queue.publish(job.id, job.premium)
+        await queue.publish(job.id, job.available_at.timestamp())
     except RedisError:
         log.warning("queue_publish_deferred")
 
@@ -388,11 +221,7 @@ async def submit(
     exclude_format: str | None = None,
 ):
     link = normalize(source, config.extra_hosts) if isinstance(source, str) else source
-    async with queue.admission(
-        config.max_queued_jobs,
-        platform=link.platform,
-        platform_limit=config.platform_per_minute,
-    ):
+    async with queue.admission(config.max_queued_jobs):
         job_id = uuid4().hex
         view = progress(lang, job_id, "processing")
         status_message = message if replace else await view.send(message)
@@ -474,7 +303,6 @@ async def media_action(
                 caption=bool(message.photo),
             )
         return
-    await queue.rate(f"user:{user_id}", config.user_per_minute)
     if kind == "f":
         old = await repo.job(token, user_id)
         if old.menu_message != message.message_id:
@@ -557,7 +385,6 @@ async def links(
     if not urls:
         await download_error(lang, Code.URL).send(message)
         return
-    await queue.rate(f"user:{message.from_user.id}", config.user_per_minute)
     seen = set()
     for url in urls:
         try:
@@ -610,7 +437,6 @@ def dispatcher(config: Config, repo: Repository, queue: Queue, bot: Bot) -> Disp
         config=config,
         repo=repo,
         queue=queue,
-        payments=Payments(repo, bot),
         metrics=Metrics(queue.redis),
     )
     dp.update.middleware(Accounts())

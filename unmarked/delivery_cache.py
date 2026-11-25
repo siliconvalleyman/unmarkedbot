@@ -10,7 +10,7 @@ from unmarked.repository import Repository, digest
 CACHE_ERRORS = (RedisError, OSError, TimeoutError)
 
 
-def valid_files(files, limit: int) -> bool:
+def valid_files(files) -> bool:
     return bool(
         isinstance(files, list)
         and 0 < len(files) <= 30
@@ -20,7 +20,7 @@ def valid_files(files, limit: int) -> bool:
             and item["id"]
             and item.get("kind") in ("photo", "video", "audio", "document")
             and type(item.get("size")) is int
-            and 0 < item["size"] <= limit
+            and item["size"] > 0
             for item in files
         )
     )
@@ -33,12 +33,12 @@ class DeliveryCache:
         self.namespace = repo.config.bot_token.partition(":")[0] or "default"
 
     def request_key(self, job) -> str:
-        tier = str(job.limit) if job.output == "auto" else ""
-        return f"unmarked:hot:{self.namespace}:" + digest(job.platform, job.url, job.output, tier)
+        transport = str(self.repo.config.upload_bytes) if job.output in ("auto", "inspect") else ""
+        return f"unmarked:hot:{self.namespace}:" + digest(job.platform, job.url, job.output, transport)
 
     def file_key(self, job, media_id: str) -> str:
-        tier = str(job.limit) if job.output == "auto" else ""
-        return digest("2", self.namespace, job.platform, media_id, job.output, tier)
+        transport = str(self.repo.config.upload_bytes) if job.output in ("auto", "inspect") else ""
+        return digest("2", self.namespace, job.platform, media_id, job.output, transport)
 
     async def document(self, key: str) -> dict | None:
         try:
@@ -69,7 +69,7 @@ class DeliveryCache:
             and isinstance(entry.get("expires"), (int, float))
             and entry["expires"] > time()
             and isinstance(entry.get("media"), str)
-            and valid_files(entry.get("files"), job.limit)
+            and valid_files(entry.get("files"))
         ):
             return entry["media"], entry["files"]
         return None
@@ -81,7 +81,7 @@ class DeliveryCache:
         if not verified:
             return None
         media_id, expires = verified
-        files = await self.repo.cache(self.file_key(job, media_id), job.limit)
+        files = await self.repo.cache(self.file_key(job, media_id))
         if not files:
             return None
         await self.remember(job, media_id, files, expires.timestamp())

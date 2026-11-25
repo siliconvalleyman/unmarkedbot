@@ -5,15 +5,12 @@ COMMANDS = (
     ("start", "Запустить бота", "Start the bot", "Botni boshlash"),
     ("help", "Как пользоваться", "How to use the bot", "Botdan foydalanish"),
     ("language", "Выбрать язык", "Change language", "Tilni o‘zgartirish"),
-    ("premium", "Подписка Premium", "Premium subscription", "Premium obuna"),
-    ("profile", "Мой аккаунт", "Your account", "Mening hisobim"),
+    ("profile", "О загрузках", "About downloads", "Yuklash haqida"),
     ("settings", "Настройки", "Settings", "Sozlamalar"),
-    ("referral", "Пригласить друга", "Invite a friend", "Do‘st taklif qilish"),
     ("support", "Поддержка", "Contact support", "Yordamga murojaat"),
     ("cancel", "Отменить загрузку", "Cancel downloads", "Yuklashni bekor qilish"),
     ("terms", "Условия использования", "Terms of use", "Foydalanish shartlari"),
     ("privacy", "Конфиденциальность", "Privacy policy", "Maxfiylik siyosati"),
-    ("paysupport", "Помощь с оплатой", "Payment support", "To‘lov bo‘yicha yordam"),
 )
 ADMIN = ("admin", "Управление ботом", "Manage the bot", "Bot boshqaruvi")
 
@@ -22,19 +19,12 @@ ADMIN_COPY = {
     "stats": "Статистика",
     "server": "Очередь и сервер",
     "find": "Найти пользователя",
-    "limits": "Лимиты и цена",
     "platforms": "Платформы",
     "maintenance": "Обслуживание",
-    "ad": "Реклама",
     "broadcast": "Рассылка",
     "errors": "Журнал ошибок",
-    "refund": "Возврат Stars",
     "prompt_find": "Отправьте числовой ID Telegram или @имя пользователя.",
-    "prompt_limits": "Отправьте параметр и значение, например free_daily 5.\n\n"
-    "free_daily — базовый дневной лимит\npremium_daily — дневной лимит Premium\npremium_stars — цена подписки в Stars",
-    "prompt_ad": "Отправьте код языка и текст до 350 символов. Чтобы удалить объявление, укажите код языка и дефис.",
     "prompt_broadcast": "Отправьте текст рассылки. Максимум 4 000 символов. Следующий шаг — предпросмотр и подтверждение.",
-    "prompt_refund": "Отправьте ID платежа Telegram Stars. Возврат потребует подтверждения.",
     "confirm": "Подтвердить",
     "back": "Панель управления",
     "cancel": "Отменить",
@@ -52,19 +42,15 @@ ADMIN_COPY = {
     "platform_confirm": "{action} загрузки с {platform}?",
     "ban": "Ограничить доступ",
     "unban": "Восстановить доступ",
-    "grant": "Выдать Premium на 30 дней",
-    "revoke": "Отозвать выданный Premium",
     "account_confirm": "{action} для пользователя {user}?",
     "account": "Пользователь {id}",
-    "account_details": "Имя: {username}\nPremium до: {premium}\nБонусные загрузки: {credits}",
-    "setting_confirm": "Установить {key} = {value}?",
-    "ad_confirm": "Сохранить объявление для языка «{lang}»?\n\n{value}",
+    "account_details": "Имя: {username}\nДоступ: {state}",
+    "restricted": "Ограничен",
+    "available": "Открыт",
     "broadcast_confirm": "Отправить рассылку всем получателям?",
-    "refund_confirm": "Подтвердить возврат по платежу {value}?",
     "stats_body": "Пользователи: {total} · Новые за сутки: {new}\nАктивные: {day} за сутки · {month} за 30 дней\n\n"
-    "Загрузки: {requests} · Успешно: {success} · Ошибки: {failed}\nИз кэша: {hit:.1f}%\n\n"
-    "Пользователи Premium: {premium} · Доход в Stars: {revenue}",
-    "queue_body": "В очереди: {free} базовых · {premium} Premium\nВ работе: {running} · Выбирают формат: {waiting}\n"
+    "Загрузки: {requests} · Успешно: {success} · Ошибки: {failed}\nИз кэша: {hit:.1f}%",
+    "queue_body": "В очереди: {queued}\nВ работе: {running} · Выбирают формат: {waiting}\n"
     "Свободно на диске: {disk_free} из {disk_total} МБ",
     "resources": "Память: {memory} МБ · Время ЦП: {cpu} с",
     "broadcast_state": "Рассылка: {state} · Доставлено: {delivered} · Ошибки: {failed}",
@@ -106,9 +92,14 @@ def admin_text(key: str, /, **values) -> str:
 
 MESSAGES = {
     "start": (
-        "Отправьте ссылку на открытую публикацию. Бот загрузит видео, фото или аудио прямо в этот чат.",
-        "Send a link to a public post to download its video, photos or audio in this chat.",
-        "Ochiq post havolasini yuboring. Video, rasm yoki audio shu chatga keladi.",
+        "Отправьте ссылку на открытую публикацию. Видео, фото и аудио доступны бесплатно.",
+        "Send a public link to get video, photos or audio for free.",
+        "Video, rasm yoki audio olish uchun ochiq havola yuboring. Yuklash bepul.",
+    ),
+    "legacy_checkout": (
+        "Загрузки бесплатны. Счёт больше не действует.",
+        "Downloads are free. This invoice has expired.",
+        "Yuklash bepul. Bu hisob endi amal qilmaydi.",
     ),
     "help": (
         "Отправьте одну или несколько ссылок на открытые публикации.\n\n"
@@ -120,23 +111,17 @@ MESSAGES = {
         "yuklanadi. Uzun video uchun sifat yoki audio formatini tanlang.",
     ),
     "terms": (
-        "Скачивайте только материалы, на которые у вас есть права или разрешение. Соблюдайте правила "
-        "источника. Premium продлевается каждые 30 дней, пока не отключено автопродление. /paysupport",
-        "Download media you own or have permission to save. Follow the source platform’s terms. "
-        "Premium renews every 30 days until you disable renewal. /paysupport",
-        "Faqat o‘zingizga tegishli yoki ruxsat berilgan materiallarni yuklang. Manba qoidalariga rioya "
-        "qiling. Avtomatik uzaytirish yoqilgan bo‘lsa, Premium har 30 kunda uzaytiriladi. /paysupport",
+        "Скачивайте материалы, на которые у вас есть права или разрешение. Соблюдайте правила источника.",
+        "Download media you own or have permission to save. Follow the source platform’s terms.",
+        "Faqat o‘zingizga tegishli yoki ruxsat berilgan materiallarni yuklang. Manba qoidalariga rioya qiling.",
     ),
     "privacy": (
-        "Бот хранит ID Telegram, имя пользователя, язык, квоты, историю загрузок, рефералов и данные "
-        "оплаты. Рабочие ссылки и файлы используются для обработки запроса. История загрузок хранится "
-        "{days} дн. Telegram обрабатывает сообщения и платежи. Вопросы: /support",
-        "The bot stores your Telegram ID, username, language, quota, download history, referrals, and "
-        "payment records. It uses submitted links and temporary files to process downloads. Download "
-        "history is kept for {days} days. Telegram handles messages and payments. Questions: /support",
-        "Bot Telegram ID, foydalanuvchi nomi, til, kvota, yuklash tarixi, takliflar va to‘lov "
-        "ma’lumotlarini saqlaydi. Havolalar va vaqtinchalik fayllar yuklashda ishlatiladi. Yuklash tarixi "
-        "{days} kun saqlanadi. Xabarlar va to‘lovlarni Telegram boshqaradi. Savollar: /support",
+        "Бот хранит ID Telegram, имя пользователя, язык и историю загрузок за {days} дн. для работы сервиса. "
+        "Ссылки и временные файлы используются для обработки запросов. Вопросы: /support",
+        "The bot stores your Telegram ID, username, language and {days} days of download history to operate the service. "
+        "Links and temporary files are used to process requests. Questions: /support",
+        "Bot ishlashi uchun Telegram ID, foydalanuvchi nomi, til va {days} kunlik yuklash tarixi saqlanadi. "
+        "So‘rovlar uchun havolalar va vaqtinchalik fayllar ishlatiladi. Savollar: /support",
     ),
     "language": (
         "Выберите язык сообщений бота.",
@@ -149,11 +134,6 @@ MESSAGES = {
         "Interfeys tili yangilandi.",
     ),
     "support": ("Поддержка: {contact}", "Support: {contact}", "Yordam: {contact}"),
-    "pay_support": (
-        "По вопросам оплаты и возвратов напишите {contact}. Укажите дату и ID платежа из /premium.",
-        "For payments or refunds, contact {contact} with the date and charge ID from /premium.",
-        "To‘lov va qaytarish uchun {contact} bilan bog‘laning. /premium bo‘limidagi sana va to‘lov ID’ni yozing.",
-    ),
     "no_support": (
         "Контакт поддержки указан в профиле бота.",
         "See the bot profile for support details.",
@@ -173,28 +153,15 @@ MESSAGES = {
     "back": ("Назад", "Back", "Orqaga"),
     "settings": ("Настройки", "Settings", "Sozlamalar"),
     "help_title": ("Как пользоваться", "How to download", "Qanday yuklanadi"),
-    "profile_title": ("Мой профиль", "My profile", "Profilim"),
-    "referral_title": ("Пригласить друга", "Invite a friend", "Do‘st taklif qilish"),
+    "profile_title": ("О загрузках", "About downloads", "Yuklash haqida"),
     "support_title": ("Поддержка", "Support", "Yordam"),
     "terms_title": ("Условия использования", "Terms of use", "Foydalanish shartlari"),
     "privacy_title": ("Конфиденциальность", "Privacy", "Maxfiylik"),
-    "paysupport_title": ("Помощь с оплатой", "Payment support", "To‘lov bo‘yicha yordam"),
     "language_title": ("Язык интерфейса", "Interface language", "Interfeys tili"),
-    "premium_title": ("Premium", "Premium", "Premium"),
-    "free_tier": ("Базовый тариф", "Free plan", "Bepul tarif"),
     "quality": ("Качество видео", "Video quality", "Video sifati"),
     "audio_title": ("Аудио", "Audio", "Audio"),
-    "open_invoice": ("Открыть счёт", "Open invoice", "Hisobni ochish"),
-    "invoice_ready": (
-        "Проверьте сумму и подтвердите оплату в Telegram.",
-        "Review the total and confirm in Telegram.",
-        "Summani tekshiring va Telegram’da tasdiqlang.",
-    ),
-    "payment_row": (
-        "{date} · {amount} ⭐ · {state}\nID платежа: {charge}",
-        "{date} · {amount} ⭐ · {state}\nCharge ID: {charge}",
-        "{date} · {amount} ⭐ · {state}\nTo‘lov ID: {charge}",
-    ),
+    "original_audio": ("Оригинал", "Original", "Asl format"),
+    "video": ("Видео", "Video", "Video"),
     "menu_hint": (
         "Для новой загрузки отправьте ссылку сообщением.",
         "Send a link to start a new download.",
@@ -202,63 +169,21 @@ MESSAGES = {
     ),
     "error_title": ("Загрузка не выполнена", "Download could not be completed", "Yuklash bajarilmadi"),
     "file_limit": (
-        "Лимит для одного файла: {size} МБ.",
-        "File size limit: {size} MB.",
-        "Bitta fayl limiti: {size} MB.",
+        "Ограничение Telegram на один файл: {size} МБ.",
+        "Telegram limit per file: {size} MB.",
+        "Telegram’da bitta fayl limiti: {size} MB.",
     ),
     "cancel_none": ("Активных загрузок нет.", "There are no active downloads.", "Faol yuklashlar yo‘q."),
     "profile": (
-        "{tier}\nЗагрузки за сутки (UTC): {used} из {limit}\nБонусные загрузки: {credits}",
-        "{tier}\nDaily usage (UTC): {used}/{limit}\nBonus downloads: {credits}",
-        "{tier}\nKunlik foydalanish (UTC): {used}/{limit}\nBonus yuklashlar: {credits}",
-    ),
-    "referral": (
-        "Ваша ссылка\n{link}\n\nПриглашено: {total} · Наград получено: {paid}\n"
-        "Вы получите {reward} бонусных загрузок, когда приглашённый пользователь скачает {minimum} разных публикаций.",
-        "{link}\nInvited: {total}\nRewards earned: {paid}\nEarn {reward} downloads when a new user "
-        "successfully downloads {minimum} different posts.",
-        "{link}\nTaklif qilinganlar: {total}\nOlingan mukofotlar: {paid}\nYangi foydalanuvchi "
-        "{minimum} ta turli postni muvaffaqiyatli yuklasa, sizga {reward} ta yuklash beriladi.",
-    ),
-    "premium": (
-        "{price} ⭐ за 30 дней\n\nДо {limit} загрузок в сутки\nФайлы до {size} МБ\n"
-        "Приоритет в очереди, без рекламы\n\nАвтопродление можно отключить в этом разделе.",
-        "Premium · {price} ⭐ every 30 days\nUp to {limit} downloads per day, priority, files up to "
-        "{size} MB, and no ads. You can turn off auto-renewal here.",
-        "Premium · har 30 kun uchun {price} ⭐\nKuniga {limit} ta yuklash, ustuvor navbat, "
-        "{size} MB gacha fayllar va reklamasiz xizmat. Avtomatik uzaytirishni shu yerda o‘chiring.",
-    ),
-    "until": ("Действует до {date} UTC", "Active until {date} UTC", "{date} UTC gacha faol"),
-    "buy": ("Купить Premium", "Buy Premium", "Premium sotib olish"),
-    "renew_off": ("Отключить автопродление", "Turn off auto-renewal", "Avtomatik uzaytirishni o‘chirish"),
-    "renew_on": ("Включить автопродление", "Turn on auto-renewal", "Avtomatik uzaytirishni yoqish"),
-    "renew_changed": (
-        "Автопродление обновлено.",
-        "Renewal preference updated.",
-        "Uzaytirish sozlamasi yangilandi.",
-    ),
-    "history": ("История платежей", "Payment history", "To‘lovlar tarixi"),
-    "previous_page": ("Предыдущая", "Previous", "Oldingi"),
-    "next_page": ("Следующая", "Next", "Keyingi"),
-    "no_payments": ("Платежей пока нет.", "No payments yet.", "Hali to‘lov yo‘q."),
-    "refunded": ("Возврат", "Refunded", "Qaytarilgan"),
-    "paid": ("Оплачено", "Paid", "To‘langan"),
-    "payment_ok": (
-        "Платёж подтверждён. Premium активен.",
-        "Payment confirmed. Premium is active.",
-        "To‘lov tasdiqlandi. Premium faol.",
-    ),
-    "payment_error": (
-        "Не удалось подтвердить счёт. Откройте /premium или обратитесь в /paysupport.",
-        "The invoice could not be verified. Open /premium or contact /paysupport.",
-        "Hisob tasdiqlanmadi. /premium bo‘limini oching yoki /paysupport orqali murojaat qiling.",
+        "Все загрузки бесплатны. Дневных лимитов нет.\n\nTelegram принимает файлы до {size} МБ.",
+        "All downloads are free, with no daily allowance.\n\nTelegram accepts files up to {size} MB.",
+        "Yuklash bepul. Kunlik kvota yo‘q.\n\nTelegram {size} MB gacha fayl qabul qiladi.",
     ),
     "choose": (
         "Выберите качество видео или аудиоформат.",
         "Choose a video quality or an audio format.",
         "Video sifati yoki audio formatini tanlang.",
     ),
-    "audio": ("{format} · аудио", "{format} · audio", "{format} · audio"),
     "convert": ("Скачать MP3", "Download MP3", "MP3 yuklash"),
     "mb": ("МБ", "MB", "MB"),
     Code.URL: (
@@ -287,14 +212,14 @@ MESSAGES = {
         "Kirish cheklangan. /support",
     ),
     Code.RATE: (
-        "Слишком много запросов. Попробуйте позже.",
-        "Too many requests. Try again later.",
-        "So‘rovlar ko‘p. Keyin qayta urining.",
+        "Источник временно ограничил запросы. Попробуйте позже.",
+        "The source is temporarily limiting requests. Try again later.",
+        "Manba so‘rovlarni vaqtincha chekladi. Keyin qayta urining.",
     ),
-    Code.LIMIT: (
-        "Дневной лимит исчерпан. /profile",
-        "You’ve reached your daily limit. /profile",
-        "Kunlik limit tugadi. /profile",
+    Code.BUSY: (
+        "Сервис сейчас занят. Попробуйте ещё раз чуть позже.",
+        "The service is busy. Try again shortly.",
+        "Xizmat hozir band. Birozdan keyin qayta urining.",
     ),
     Code.DUPE: (
         "Эта ссылка уже в очереди.",
@@ -327,9 +252,9 @@ MESSAGES = {
         "Yuklash vaqti tugadi.",
     ),
     Code.SIZE: (
-        "Файл превышает лимит. Для видео с выбором формата попробуйте меньшее разрешение или аудио.",
-        "The file exceeds your limit. Choose a lower resolution or check /premium.",
-        "Fayl limitdan katta. Pastroq sifatni tanlang yoki /premium bo‘limini tekshiring.",
+        "Файл слишком большой для отправки в Telegram. Если доступен выбор формата, попробуйте другое разрешение или аудио.",
+        "This file is too large for Telegram. If format choices are available, try another resolution or audio.",
+        "Fayl Telegram uchun juda katta. Format tanlovi bo‘lsa, boshqa sifat yoki audioni sinab ko‘ring.",
     ),
     Code.PROCESS: ("Не удалось обработать файл.", "Couldn’t process the file.", "Faylga ishlov berilmadi."),
     Code.UPLOAD: (
