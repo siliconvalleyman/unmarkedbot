@@ -67,6 +67,7 @@ MESSAGES = {
     ),
     "processing": ("🔍 Обрабатываю ссылку...", "🔍 Checking the link...", "🔍 Havola tekshirilmoqda..."),
     "downloading": ("⏳ Скачиваю файл...", "⏳ Downloading...", "⏳ Fayl yuklanmoqda..."),
+    "preparing": ("⚙️ Готовлю файл...", "⚙️ Preparing the file...", "⚙️ Fayl tayyorlanmoqda..."),
     "uploading": ("📤 Отправляю файл...", "📤 Sending the file...", "📤 Fayl yuborilmoqda..."),
     "retry": ("⏳ Повторяю попытку...", "⏳ Retrying...", "⏳ Qayta urinilmoqda..."),
     "done": ("✅ Готово!", "✅ Done!", "✅ Tayyor!"),

@@ -3,7 +3,6 @@ import contextlib
 import json
 import re
 import signal
-from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from time import perf_counter
 from typing import Any
@@ -278,8 +277,11 @@ async def submit(
     arrived_at: float | None = None,
 ):
     link = normalize(source, config.extra_hosts) if isinstance(source, str) else source
-    await queue.rate(f"platform:{link.platform}", config.platform_per_minute)
-    async with queue.admission(config.max_queued_jobs):
+    async with queue.admission(
+        config.max_queued_jobs,
+        platform=link.platform,
+        platform_limit=config.platform_per_minute,
+    ):
         progress = await message.answer(tr(lang, "processing"))
         if metrics is not None and arrived_at is not None:
             metrics.observe("ack", perf_counter() - arrived_at)
@@ -288,8 +290,11 @@ async def submit(
         except Failure as exc:
             await progress.edit_text(tr(lang, exc.code))
             return
-        except (SQLAlchemyError, RedisError, OSError):
-            await progress.edit_text(tr(lang, Code.SERVICE))
+        except (SQLAlchemyError, RedisError, OSError, TimeoutError):
+            if progress.bot:
+                await status(
+                    progress.bot, message.chat.id, progress.message_id, tr(lang, Code.SERVICE), terminal=True
+                )
             return
         await publish(queue, job)
 
@@ -429,58 +434,112 @@ def update_actor(update: Update) -> tuple[str, int]:
     return "update", update.update_id
 
 
-async def process_updates(dp: Dispatcher, bot: Bot, updates: list[Update], completed: set[int], limit: int):
-    groups = defaultdict(list)
-    for update in updates:
-        if update.update_id not in completed:
-            groups[update_actor(update)].append(update)
-    capacity = asyncio.Semaphore(limit)
-    failures = {}
+class PollWindow:
+    """Handle independent chats while keeping Telegram's acknowledgement prefix intact."""
 
-    async def handle(group):
-        async with capacity:
-            for update in group:
-                try:
-                    await dp.feed_update(bot, update)
-                    completed.add(update.update_id)
-                except Exception as exc:
-                    failures[update.update_id] = exc
-                    break
+    limit = 100
 
-    await asyncio.gather(*(handle(group) for group in groups.values()))
-    offset = None
-    for update in updates:
-        if update.update_id not in completed:
-            return offset, failures.get(update.update_id)
-        offset = update.update_id + 1
-        completed.remove(update.update_id)
-    return offset, None
+    def __init__(self, dp: Dispatcher, bot: Bot):
+        self.dp = dp
+        self.bot = bot
+        self.capacity = asyncio.Semaphore(dp["config"].update_concurrency)
+        self.timeout = dp["config"].update_timeout
+        self.pending: dict[int, tuple[tuple[str, int], asyncio.Task[Exception | None]]] = {}
+        self.offset: int | None = None
+        self.retry_from: int | None = None
+
+    def add(self, updates: list[Update]) -> int:
+        if self.retry_from is not None and updates and updates[0].update_id > self.retry_from:
+            # The upstream queue no longer contains the failed update.
+            self.retry_from = None
+        added = 0
+        for update in updates:
+            if len(self.pending) >= self.limit:
+                break
+            index = update.update_id
+            if index in self.pending or (self.offset is not None and index < self.offset):
+                continue
+            actor = update_actor(update)
+            previous = next((task for key, task in reversed(self.pending.values()) if key == actor), None)
+            self.pending[index] = actor, asyncio.create_task(self.handle(update, previous))
+            if index == self.retry_from:
+                self.retry_from = None
+            added += 1
+        return added
+
+    async def handle(
+        self, update: Update, previous: asyncio.Task[Exception | None] | None
+    ) -> Exception | None:
+        if previous and (failure := await previous):
+            return failure
+        async with self.capacity:
+            try:
+                async with asyncio.timeout(self.timeout):
+                    await self.dp.feed_update(self.bot, update)
+            except Exception as exc:
+                return exc
+        return None
+
+    async def acknowledge(self) -> None:
+        for index in sorted(self.pending):
+            if self.retry_from is not None and index >= self.retry_from:
+                return
+            actor, task = self.pending[index]
+            if not task.done():
+                return
+            if failure := task.result():
+                self.retry_from = index
+                retry = []
+                for stale, (key, follower) in list(self.pending.items()):
+                    if key == actor:
+                        follower.cancel()
+                        retry.append(follower)
+                        del self.pending[stale]
+                await asyncio.gather(*retry, return_exceptions=True)
+                raise failure
+            self.offset = index + 1
+            del self.pending[index]
+
+    async def close(self) -> None:
+        tasks = [task for _, task in self.pending.values()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def poll(dp: Dispatcher, bot: Bot):
     await bot.delete_webhook(drop_pending_updates=False)
-    offset = None
     allowed = dp.resolve_used_update_types()
-    completed: set[int] = set()
-    limit = dp["config"].update_concurrency
-    while True:
-        try:
-            updates = await bot(
-                GetUpdates(offset=offset, timeout=25, allowed_updates=allowed), request_timeout=35
-            )
-            next_offset, failure = await process_updates(dp, bot, updates, completed, limit)
-            if next_offset is not None:
-                offset = next_offset
-            if failure:
-                raise failure
-        except TelegramRetryAfter as exc:
-            await asyncio.sleep(exc.retry_after)
-        except (SQLAlchemyError, RedisError, TelegramAPIError, OSError, TimeoutError) as exc:
-            log.warning("polling_dependency_%s", type(exc).__name__)
-            await asyncio.sleep(3)
-        except Exception as exc:
-            log.error("polling_iteration_%s", type(exc).__name__)
-            await asyncio.sleep(3)
+    window = PollWindow(dp, bot)
+    try:
+        while True:
+            try:
+                await window.acknowledge()
+                if len(window.pending) == window.limit:
+                    await asyncio.sleep(0.25)
+                    continue
+                busy = bool(window.pending)
+                updates = await bot(
+                    GetUpdates(
+                        offset=window.offset,
+                        limit=window.limit,
+                        timeout=0 if busy else 25,
+                        allowed_updates=allowed,
+                    ),
+                    request_timeout=8 if busy else 35,
+                )
+                if not window.add(updates) and busy:
+                    await asyncio.sleep(0.25)
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(exc.retry_after)
+            except (SQLAlchemyError, RedisError, TelegramAPIError, OSError, TimeoutError) as exc:
+                log.warning("polling_dependency_%s", type(exc).__name__)
+                await asyncio.sleep(3)
+            except Exception as exc:
+                log.error("polling_iteration_%s", type(exc).__name__)
+                await asyncio.sleep(3)
+    finally:
+        await window.close()
 
 
 async def main():

@@ -8,7 +8,9 @@ from pathlib import Path
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.methods import SendAudio, SendDocument, SendPhoto, SendVideo
+from aiogram.methods.base import TelegramMethod, TelegramType
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Message
 
 from unmarked.config import Config
@@ -16,12 +18,31 @@ from unmarked.errors import Code, Failure
 from unmarked.i18n import tr
 
 FILE_NAME = re.compile(r"^(?:media-\d+\.(?:mp4|jpg|m4a|mp3)|thumb-\d+\.jpg|poster\.jpg|progress)$")
+MEDIA_METHODS = {SendAudio: "audio", SendDocument: "document", SendPhoto: "photo", SendVideo: "video"}
+STATUS_TIMEOUT = 0.8
+
+
+class TelegramSession(AiohttpSession):
+    def __init__(self, config: Config):
+        super().__init__(timeout=config.telegram_control_timeout)
+        self.upload_timeout = config.telegram_timeout
+
+    async def make_request(
+        self,
+        bot: Bot,
+        method: TelegramMethod[TelegramType],
+        timeout: int | None = None,
+    ) -> TelegramType:
+        if timeout is None and (field := MEDIA_METHODS.get(type(method))):
+            if isinstance(getattr(method, field), InputFile):
+                timeout = self.upload_timeout
+        return await super().make_request(bot, method, timeout)
 
 
 def bot_for(config: Config) -> Bot:
     if not config.bot_token:
         raise RuntimeError("BOT_TOKEN is required")
-    session = AiohttpSession(timeout=config.telegram_timeout)
+    session = TelegramSession(config)
     if config.bot_api_url:
         session.api = TelegramAPIServer.from_base(config.bot_api_url, is_local=False)
     return Bot(config.bot_token, session=session)
@@ -50,22 +71,25 @@ def formats_keyboard(job_id: str, lang: str, choices: list[dict]) -> InlineKeybo
     return keyboard(rows)
 
 
-async def status(bot: Bot, chat: int, message_id: int | None, text: str) -> None:
+async def status(bot: Bot, chat: int, message_id: int | None, text: str, *, terminal: bool = False) -> None:
     if message_id:
-        with contextlib.suppress(TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter):
-            await bot.edit_message_text(text, chat_id=chat, message_id=message_id)
+        with contextlib.suppress(TelegramAPIError, TimeoutError):
+            async with asyncio.timeout(bot.session.timeout if terminal else STATUS_TIMEOUT):
+                await bot.edit_message_text(text, chat_id=chat, message_id=message_id)
 
 
 async def erase(bot: Bot, chat: int, message_id: int | None) -> None:
     if message_id:
-        with contextlib.suppress(TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter):
-            await bot.delete_message(chat, message_id)
+        with contextlib.suppress(TelegramAPIError, TimeoutError):
+            async with asyncio.timeout(STATUS_TIMEOUT):
+                await bot.delete_message(chat, message_id)
 
 
 async def remove_buttons(bot: Bot, chat: int, message_id: int | None) -> None:
     if message_id:
-        with contextlib.suppress(TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter):
-            await bot.edit_message_reply_markup(chat_id=chat, message_id=message_id)
+        with contextlib.suppress(TelegramAPIError, TimeoutError):
+            async with asyncio.timeout(STATUS_TIMEOUT):
+                await bot.edit_message_reply_markup(chat_id=chat, message_id=message_id)
 
 
 class SpoolInput(InputFile):
@@ -102,7 +126,14 @@ class SpoolInput(InputFile):
                 os.close(directory)
 
     async def read(self, bot: Bot):
-        file = await asyncio.to_thread(self.open_checked)
+        opening = asyncio.create_task(asyncio.to_thread(self.open_checked))
+        try:
+            file = await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            with contextlib.suppress(OSError, Failure):
+                file = await opening
+                await asyncio.to_thread(file.close)
+            raise
         sent = 0
         try:
             while chunk := await asyncio.to_thread(file.read, self.chunk_size):
@@ -111,7 +142,7 @@ class SpoolInput(InputFile):
                     raise Failure(Code.SIZE)
                 yield chunk
         finally:
-            file.close()
+            await asyncio.to_thread(file.close)
 
 
 async def send_item(

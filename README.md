@@ -50,11 +50,13 @@ Cloud media uploads are capped at 50 MB and local uploads at 2,000 MB. Photos al
 | `USER_PER_MINUTE`, `PLATFORM_PER_MINUTE` | 8 incoming download requests per user and 60 admissions per platform in 60-second windows. |
 | `MAX_LINKS`, `MAX_ATTACHMENTS` | 5 URLs per message and 10 items per post. |
 | `WORKER_CONCURRENCY`, `PROCESSOR_CONCURRENCY` | 3 simultaneous jobs in each service. Size them to the host and planned worker replicas. |
-| `DELIVERY_CONCURRENCY`, `UPDATE_CONCURRENCY` | Up to 16 resident worker jobs and 16 concurrent Telegram chat handlers. Processing still has a separate limit. |
+| `DELIVERY_CONCURRENCY`, `UPDATE_CONCURRENCY` | Up to 16 resident worker jobs and 16 concurrent Telegram chat handlers. Above one delivery slot, the worker reserves one for requests with cached media or format menus. Processing still has a separate limit. |
 | `MAX_QUEUED_JOBS`, `DATABASE_POOL_SIZE`, `DATABASE_POOL_OVERFLOW` | 4,096 queued admissions and a pool of 8 plus 4 overflow connections per bot or worker process. |
 | `FRAGMENT_CONCURRENCY`, `PROCESSOR_BANDWIDTH_MBPS` | Up to 3 concurrent native media fragments. An optional download bandwidth budget per processor service. Zero leaves bandwidth unrestricted by the application. |
 | `CACHE_ACCESS_SECONDS`, `MEDIA_SENDS_PER_SECOND` | 300 seconds before a source must be checked again and 25 media sends per second across workers for a bot token. |
 | `DOWNLOAD_TIMEOUT`, `TELEGRAM_TIMEOUT`, `MAX_ATTEMPTS` | 360 and 180 seconds, with up to 3 attempts on retryable failures. |
+| `INSPECTION_TIMEOUT`, `MEDIA_TOOL_TIMEOUT` | 45 seconds for format inspection and 150 seconds per FFmpeg invocation. FFprobe uses at most 20 seconds. |
+| `TELEGRAM_CONTROL_TIMEOUT`, `UPDATE_TIMEOUT`, `JOB_TIMEOUT` | 8 seconds for Telegram control requests, 30 seconds per polling handler and 600 seconds across queueing, processing, upload and retries. Selecting a YouTube format starts a new job deadline. |
 | `MENU_MINUTES`, `RETENTION_DAYS`, `CACHE_DAYS` | 20 minutes for format menus, 30 days for task history, 30 days for files and aliases. |
 | `DISK_RESERVE_MB`, `SPOOL_BUDGET_MB` | 512 MB free-space reserve and 8,192 MB processing budget. Each processor slot receives a share of the budget. |
 | `PROCESSOR_MEMORY`, `PROCESSOR_CPUS` | 2 GB and 2.5 cores per processor container. |
@@ -67,7 +69,7 @@ Cloud media uploads are capped at 50 MB and local uploads at 2,000 MB. Photos al
 
 ## Operations
 
-- **Queue and caching.** PostgreSQL owns the job state, quota reservation, leases and delivery checkpoints. Redis handles priority dispatch, throttling and distributed locks. The worker rebuilds pending dispatch entries from PostgreSQL after a Redis restart. Cache entries use Telegram `file_id`s and get rebuilt on Telegram file-reference errors. A crash after Telegram accepts an upload and before the checkpoint commits can cause an individual attachment to be sent again.
+- **Queue and caching.** PostgreSQL owns the job state, quota reservation, deadlines, leases and delivery checkpoints. Redis handles priority dispatch, scheduled retries, throttling and distributed locks. The worker rebuilds pending dispatch entries from PostgreSQL after a Redis restart. Cache entries use Telegram `file_id`s and get rebuilt on Telegram file-reference errors. A crash after Telegram accepts an upload and before the checkpoint commits can cause an individual attachment to be sent again.
 - **Admin.** `/admin` shows retained download statistics, activity, premium and Stars totals, queue and disk state, and sanitized error codes. Admins can search for users, ban or unban them, manage manual grants, patch prices and daily limits, toggle platforms and maintenance, manage ads, refund Stars, and confirm broadcasts. Refund a paid charge to change the corresponding paid entitlement. Admin statistics on downloads cover the retained history period.
 - **Payments.** Purchases use recurring Telegram Stars invoice links. Checkout validates the payer and stored price. Only a verified Telegram successful-payment update activates entitlement. Renewal uses Telegram’s recorded expiration. `/premium` exposes payment history and renewal controls. Test purchases with a bot you control. [Telegram Stars payment workflow](https://core.telegram.org/bots/payments-stars)
 - **Referrals.** A first-time account can be attributed once, through its `/start` referral parameter. Self-referrals and duplicate Telegram IDs are rejected. Qualification counts distinct successful download IDs. The bot cannot determine whether one person controls several Telegram accounts.
@@ -126,7 +128,11 @@ The live processor retrieved an [MDN sample video](https://interactive-examples.
 
 PostgreSQL, Redis, FFmpeg, and FFprobe ran locally for the automated integration suite. Compose validated its service definitions. The Windows test host lacked a Docker daemon, and GitHub Actions reported a startup failure before it ran the Linux build. Live Telegram command handling, delivery and file reuse, Stars checkout, and refunds still need your test bot token, a private Telegram chat, and Telegram’s Stars test environment.
 
-## Performance benchmark
+## Performance audits
+
+See the [latency and stall audit](benchmarks/performance-report.md) for measurements against `4f8e720`, the current workload limits, and commands to reproduce the benchmarks. Migration `0003` adds nullable queue and deadline timestamps to existing jobs. Apply it before starting the updated bot and worker.
+
+### Earlier optimization pass
 
 The comparison uses the pre-optimization revision `fc6f42f` and the optimization revision `d39a7b6`. Both ran on the same Windows host with Python 3.12, PostgreSQL 17.12, and Redis 8.10.2. Each case sends a simultaneous burst through Aiogram with 48 harness ingress slots, real PostgreSQL and Redis, and local fixtures for Telegram and the processor. Fixtures add 3 ms per Telegram request and 35 ms per processor request. The optimized run raised media pacing to 1,000/s to measure application capacity. The production default is 25/s. Cold cases used distinct, previously unseen links. Warm cases repeated those links from new accounts.
 

@@ -192,6 +192,62 @@ async def test_rate_limit_and_exclusive_lock(services):
         assert free
 
 
+async def test_deferred_capacity_keeps_attempt_and_expired_jobs_stop(services, monkeypatch):
+    from time import time
+
+    from aiohttp import ClientSession
+
+    from unmarked.models import History
+    from unmarked.worker import Worker
+
+    repo, queue = services
+    await repo.touch(306, None, "en", None)
+    job = await repo.submit(306, normalize(SHORT), None)
+    claimed = await repo.claim(job.id, "fixture")
+    assert claimed and claimed.attempt == 1
+    due = await repo.retry(job.id, "fixture", 10, deferred=True)
+    assert due
+    await queue.schedule(job.id, False, time() - 1)
+    await queue.promote_due()
+    assert await queue.next(False) == job.id
+    async with repo.sessions.begin() as db:
+        pending = await db.get_one(Job, job.id)
+        assert pending.attempt == 0
+        pending.available_at = now() - timedelta(seconds=1)
+        pending.deadline_at = pending.available_at
+    async with ClientSession() as http:
+        worker = Worker(repo.config, repo, queue, AsyncMock(), http)
+        media = AsyncMock()
+        monkeypatch.setattr(worker, "work", media)
+        await worker.run_one(job.id)
+        media.assert_not_awaited()
+    async with repo.sessions() as db:
+        history = await db.get_one(History, job.id)
+        assert history.outcome == "failed" and history.error == Code.TIMEOUT
+
+
+async def test_deadline_sweep_expires_unstarted_jobs_and_leaves_active_jobs(services):
+    from time import time
+
+    repo, queue = services
+    await repo.touch(307, None, "uz", None)
+    await repo.touch(308, None, "en", None)
+    expired = await repo.submit(307, normalize(SHORT), None)
+    waiting = await repo.submit(308, normalize(SHORT), None)
+    await queue.publish(waiting.id, False)
+    await queue.schedule(expired.id, False, time() - 1)
+    async with repo.sessions.begin() as db:
+        row = await db.get_one(Job, expired.id)
+        row.deadline_at = now() - timedelta(seconds=1)
+        row.available_at = now() + timedelta(seconds=30)
+    timed_out = await repo.expire_queued_jobs()
+    assert [(job.id, lang, job.state) for job, lang in timed_out] == [(expired.id, "uz", "failed")]
+    await queue.discard([job.id for job, _ in timed_out])
+    await queue.promote_due()
+    assert await queue.next(False) == waiting.id
+    assert await queue.counts() == (0, 0)
+
+
 async def test_worker_reuses_file_id_and_recovers_stale_cache(services, monkeypatch):
     from types import SimpleNamespace
 

@@ -42,6 +42,10 @@ from unmarked.telegram_io import (
 TRANSIENT = (RedisError, SQLAlchemyError, TelegramAPIError, ClientError, OSError, TimeoutError)
 
 
+class ColdLaneFull(Exception):
+    """Keep a delivery slot available while all cold slots are occupied."""
+
+
 class Worker:
     def __init__(self, config: Config, repo: Repository, queue: Queue, bot: Bot, http: ClientSession):
         self.config = config
@@ -53,6 +57,7 @@ class Worker:
         self.stop = asyncio.Event()
         self.cache = DeliveryCache(queue.redis, repo)
         self.processing = asyncio.Semaphore(config.worker_concurrency)
+        self.cold_slots = asyncio.Semaphore(max(1, config.delivery_concurrency - 1))
         self.inflight: dict[str, asyncio.Event] = {}
         self.metrics = Metrics(queue.redis)
 
@@ -64,6 +69,9 @@ class Worker:
                 if done:
                     return task.result()
                 if not await self.repo.heartbeat(job.id, owner):
+                    current = await self.repo.job(job.id)
+                    if current.state in ("success", "failed", "cancelled", "waiting"):
+                        return await task
                     raise Failure(Code.CANCELLED)
         finally:
             if not task.done():
@@ -89,7 +97,24 @@ class Worker:
                 raise Failure(Code.CANCELLED)
             if job.attempt > self.config.max_attempts:
                 raise Failure(Code.TIMEOUT)
-            await self.guarded(job, owner, lang)
+            remaining = (
+                (job.deadline_at - now()).total_seconds() if job.deadline_at else self.config.job_timeout
+            )
+            if remaining <= 0:
+                raise Failure(Code.TIMEOUT)
+            async with asyncio.timeout(remaining):
+                await self.guarded(job, owner, lang)
+            return
+        except ColdLaneFull:
+            due = await self.repo.retry(job.id, owner, 0.55 + (int(job.id[:2], 16) / 600), deferred=True)
+            if due:
+                self.metrics.count("cold_deferred")
+                await self.schedule(job, due.timestamp())
+            else:
+                await self.repo.finish(job.id, owner, Code.CANCELLED)
+                await status(
+                    self.bot, job.user_id, job.status_message, tr(lang, Code.CANCELLED), terminal=True
+                )
             return
         except Failure as exc:
             code = exc.code
@@ -101,13 +126,18 @@ class Worker:
             code = Code.UPLOAD
         except TelegramAPIError:
             code = Code.NETWORK
+        except TimeoutError:
+            code = Code.TIMEOUT
         except TRANSIENT:
             code = Code.SERVICE
         except Exception as exc:
             log.error("unexpected_worker_error_%s", type(exc).__name__)
             code = Code.PROCESS
-        if code in RETRYABLE and job.attempt < self.config.max_attempts:
-            if await self.repo.retry(job.id, owner, max(delay, 2**job.attempt)):
+        backoff = max(delay, 2**job.attempt)
+        time_left = (job.deadline_at - now()).total_seconds() if job.deadline_at else self.config.job_timeout
+        if code in RETRYABLE and job.attempt < self.config.max_attempts and time_left > backoff:
+            if due := await self.repo.retry(job.id, owner, backoff):
+                await self.schedule(job, due.timestamp())
                 await status(self.bot, job.user_id, job.status_message, tr(lang, "retry"))
                 return
             code = Code.CANCELLED
@@ -115,7 +145,11 @@ class Worker:
         if code != Code.CANCELLED:
             self.metrics.outcome(job.platform, False)
         await remove_buttons(self.bot, job.user_id, job.menu_message)
-        await status(self.bot, job.user_id, job.status_message, tr(lang, code))
+        await status(self.bot, job.user_id, job.status_message, tr(lang, code), terminal=True)
+
+    async def schedule(self, job, due: float) -> None:
+        with contextlib.suppress(RedisError, OSError, TimeoutError):
+            await self.queue.schedule(job.id, job.premium, due)
 
     async def work(self, job, owner: str, lang: str) -> None:
         if job.output == "inspect":
@@ -124,18 +158,30 @@ class Worker:
             if cached:
                 await self.show_menu(job, owner, lang, None, cached)
                 return
-            async with self.queue.wait_lock(digest(key), self.config.download_timeout):
-                cached = await self.cache.document(key)
-                if not cached:
-                    await self.process(job, owner, lang)
-                    return
+            if self.cold_slots.locked():
+                raise ColdLaneFull
+            async with self.cold_slots:
+                async with self.queue.wait_lock(digest(key), self.config.inspection_timeout):
+                    cached = await self.cache.document(key)
+                    if not cached:
+                        await self.process(job, owner, lang)
+                        return
             await self.show_menu(job, owner, lang, None, cached)
             return
+        hit = await self.cache.lookup(job)
+        if hit and await self.deliver_cached(job, owner, lang, *hit):
+            return
+        if self.cold_slots.locked():
+            raise ColdLaneFull
+        async with self.cold_slots:
+            await self.download_or_join(job, owner, lang)
+
+    async def download_or_join(self, job, owner: str, lang: str) -> None:
         key = self.cache.request_key(job)
         deadline = asyncio.get_running_loop().time() + min(
             self.config.download_timeout + self.config.telegram_timeout, 600
         )
-        hit = await self.cache.lookup(job)
+        hit = await self.cache.hot(job)
         delay = 0.04
         while True:
             if hit and await self.deliver_cached(job, owner, lang, *hit):
@@ -144,6 +190,7 @@ class Worker:
             if negative and negative.get("error") in (Code.NETWORK, Code.TIMEOUT):
                 raise Failure(Code(negative["error"]))
             if pending := self.inflight.get(key):
+                self.metrics.count("coalesced")
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(pending.wait(), deadline - asyncio.get_running_loop().time())
             else:
@@ -181,11 +228,23 @@ class Worker:
         folder = self.spool / attempt
         endpoint = f"{self.config.processor_url}/attempt/{attempt}"
         try:
-            if job.output != "inspect":
-                await status(self.bot, job.user_id, job.status_message, tr(lang, "downloading"))
             try:
+                started = perf_counter()
                 async with self.processing:
-                    result = await self.request(endpoint, folder, job, lang)
+                    self.metrics.observe("processor_wait", perf_counter() - started)
+                    downloading = (
+                        None
+                        if job.output == "inspect"
+                        else asyncio.create_task(
+                            status(self.bot, job.user_id, job.status_message, tr(lang, "downloading"))
+                        )
+                    )
+                    try:
+                        result = await self.request(endpoint, folder, job, lang)
+                    finally:
+                        if downloading:
+                            downloading.cancel()
+                            await asyncio.gather(downloading, return_exceptions=True)
             except Failure as exc:
                 if exc.code in (Code.NETWORK, Code.TIMEOUT) and job.output != "inspect":
                     await self.cache.put(self.cache.request_key(job) + ":failure", {"error": exc.code}, 2)
@@ -212,17 +271,26 @@ class Worker:
 
     async def request(self, endpoint: str, folder: Path, job, lang: str) -> dict:
         await self.queue.rate(f"extract:{job.platform}", self.config.platform_per_minute)
+        operation_timeout = (
+            min(self.config.inspection_timeout, self.config.download_timeout)
+            if job.output == "inspect"
+            else self.config.download_timeout
+        )
 
         async def fetch():
             async with self.http.post(
-                endpoint, json={"url": job.url, "output": job.output, "limit": job.limit}
+                endpoint,
+                json={"url": job.url, "output": job.output, "limit": job.limit},
+                timeout=ClientTimeout(total=operation_timeout + 9, connect=5, sock_connect=4),
             ) as r:
                 r.raise_for_status()
                 return await r.json()
 
+        started = perf_counter()
         request = asyncio.create_task(fetch())
         try:
             previous = -15
+            preparing = False
             while True:
                 done, _ = await asyncio.wait([request], timeout=8)
                 if done:
@@ -238,18 +306,23 @@ class Worker:
 
                 def read_progress():
                     with SpoolInput(folder, "progress", 6).open_checked() as progress:
-                        return min(99, max(0, int(progress.read(6))))
+                        return min(99, max(-1, int(progress.read(6))))
 
                 try:
                     value = await asyncio.to_thread(read_progress)
                 except (OSError, ValueError, Failure):
                     continue
-                if value >= previous + 15:
+                if value == -1 and not preparing:
+                    await status(self.bot, job.user_id, job.status_message, tr(lang, "preparing"))
+                    preparing = True
+                elif value >= 0 and (preparing or value >= previous + 15):
                     await status(
                         self.bot, job.user_id, job.status_message, f"{tr(lang, 'downloading')} {value}%"
                     )
                     previous = value
+                    preparing = False
         finally:
+            self.metrics.observe("processor_rpc", perf_counter() - started)
             if not request.done():
                 request.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -295,17 +368,22 @@ class Worker:
                     await erase(self.bot, job.user_id, job.status_message)
                     return message.photo[-1].file_id if message.photo else None
                 break
+            except TelegramRetryAfter as exc:
+                if retry or exc.retry_after > 2:
+                    break
+                await asyncio.sleep(exc.retry_after)
             except TelegramAPIError:
                 if retry == 0:
                     await asyncio.sleep(1)
         log.warning("format_menu_markup_failed")
         await self.repo.cancel(job.user_id, job.id)
         await erase(self.bot, job.user_id, message.message_id)
-        await status(self.bot, job.user_id, job.status_message, tr(lang, Code.UPLOAD))
+        await status(self.bot, job.user_id, job.status_message, tr(lang, Code.UPLOAD), terminal=True)
         return None
 
     async def deliver(self, job, owner, items, folder, lang):
-        await status(self.bot, job.user_id, job.status_message, tr(lang, "uploading"))
+        if folder is not None:
+            await status(self.bot, job.user_id, job.status_message, tr(lang, "uploading"))
         if len(job.delivered) > len(items):
             raise Failure(Code.UNAVAILABLE)
         for index, item in enumerate(items):
@@ -315,7 +393,9 @@ class Worker:
                 continue
             if item["size"] > job.limit:
                 raise Failure(Code.SIZE)
+            waiting = perf_counter()
             await self.queue.pace_media(self.cache.namespace, self.config.media_sends_per_second)
+            self.metrics.observe("upload_wait", perf_counter() - waiting)
             if not await self.repo.heartbeat(job.id, owner):
                 raise Failure(Code.CANCELLED)
             markup = None
@@ -350,7 +430,7 @@ class Worker:
                 cache_key=cache_key,
             )
         self.metrics.outcome(job.platform, True, cached)
-        self.metrics.observe("total", (now() - job.created_at).total_seconds())
+        self.metrics.observe("total", (now() - (job.queued_at or job.created_at)).total_seconds())
         if cache_key:
             files = [{k: v for k, v in item.items() if k != "message_id"} for item in job.delivered]
             await self.cache.remember(job, media_id, files, time() + self.config.cache_access_seconds)
@@ -401,11 +481,46 @@ class Worker:
                 log.warning("dispatch_dependency_%s", type(exc).__name__)
             await asyncio.sleep(4)
 
+    async def promote(self):
+        while not self.stop.is_set():
+            try:
+                await self.queue.promote_due()
+            except (RedisError, OSError, TimeoutError):
+                await asyncio.sleep(1)
+            await asyncio.sleep(0.25)
+
+    async def expire_queued(self):
+        while not self.stop.is_set():
+            try:
+                expired = await self.repo.expire_queued_jobs()
+                for job, _ in expired:
+                    self.metrics.outcome(job.platform, False)
+                with contextlib.suppress(RedisError, OSError, TimeoutError):
+                    await self.queue.discard([job.id for job, _ in expired])
+                await asyncio.gather(
+                    *(
+                        status(
+                            self.bot, job.user_id, job.status_message, tr(lang, Code.TIMEOUT), terminal=True
+                        )
+                        for job, lang in expired
+                    )
+                )
+            except TRANSIENT as exc:
+                log.warning("deadline_cleanup_dependency_%s", type(exc).__name__)
+            await asyncio.sleep(4)
+
     async def run(self):
         broadcaster = Broadcaster(self.config, self.repo, self.queue, self.bot, self.stop)
         stats = asyncio.create_task(self.metrics.run())
         tasks = [asyncio.create_task(self.consume()) for _ in range(self.config.delivery_concurrency)]
-        tasks.extend([asyncio.create_task(self.dispatch()), asyncio.create_task(broadcaster.run())])
+        tasks.extend(
+            [
+                asyncio.create_task(self.dispatch()),
+                asyncio.create_task(self.expire_queued()),
+                asyncio.create_task(self.promote()),
+                asyncio.create_task(broadcaster.run()),
+            ]
+        )
         try:
             await self.stop.wait()
             _, pending = await asyncio.wait(tasks, timeout=25)
@@ -423,7 +538,7 @@ async def main():
     config = Config()
     configure_logging(config.log_level)
     repo, queue, bot = Repository(config), Queue(config.redis_url), bot_for(config)
-    async with ClientSession(timeout=ClientTimeout(total=config.download_timeout + 15)) as http:
+    async with ClientSession(timeout=ClientTimeout(total=8, connect=4)) as http:
         worker = Worker(config, repo, queue, bot, http)
         loop = asyncio.get_running_loop()
         for signum in (signal.SIGTERM, signal.SIGINT):

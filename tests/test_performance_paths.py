@@ -1,6 +1,10 @@
+import asyncio
 from types import SimpleNamespace
 
-from unmarked.bot import process_updates
+import pytest
+
+from unmarked.bot import PollWindow
+from unmarked.config import Config
 from unmarked.media_child import snapshot
 from unmarked.resources import Resources, headroom
 
@@ -57,7 +61,7 @@ def test_long_form_selection_reuses_the_inspection(monkeypatch, tmp_path):
                     {
                         "format_id": "18",
                         "url": "https://cdn.example/test.mp4",
-                        "protocol": "https",
+                        "protocol": "m3u8_native",
                         "vcodec": "h264",
                         "acodec": "mp4a",
                         "width": 640,
@@ -102,14 +106,150 @@ async def test_polling_preserves_chat_order_and_retries_only_unfinished_updates(
     def update(id_, chat):
         return SimpleNamespace(update_id=id_, message=SimpleNamespace(chat=SimpleNamespace(id=chat)))
 
-    dp = SimpleNamespace(feed_update=feed)
-    completed: set[int] = set()
+    class Dispatcher:
+        feed_update = staticmethod(feed)
+
+        def __getitem__(self, key):
+            return Config(_env_file=None, update_concurrency=4)
+
+    window = PollWindow(Dispatcher(), None)
     updates = [update(1, 1), update(2, 2), update(3, 1), update(4, 2)]
-    offset, error = await process_updates(dp, None, updates, completed, 4)
-    assert offset == 2 and isinstance(error, OSError) and completed == {3}
+    window.add(updates)
+    await asyncio.gather(*(task for _, task in window.pending.values()))
+    with pytest.raises(OSError):
+        await window.acknowledge()
+    assert window.offset == 2 and set(window.pending) == {3}
+    await window.acknowledge()
+    assert window.offset == 2
     assert events.index(1) < events.index(3) and 4 not in events
-    assert await process_updates(dp, None, updates[1:], completed, 4) == (5, None)
+    window.add(updates[1:])
+    await asyncio.gather(*(task for _, task in window.pending.values()))
+    await window.acknowledge()
+    assert window.offset == 5 and not window.pending
     assert events.count(3) == 1 and events.index(2) < events.index(4)
+
+
+async def test_active_attempt_deleted_after_cancellation(monkeypatch, tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from unmarked import processor
+
+    ready, resume = asyncio.Event(), asyncio.Event()
+    attempt = "a" * 32
+
+    async def child(request, path, config):
+        (path / "media-0.mp4").write_bytes(b"fixture")
+        ready.set()
+        await resume.wait()
+        return {"files": [{"path": "media-0.mp4"}]}
+
+    monkeypatch.setattr(processor, "run_child", child)
+    app = processor.make_app(
+        Config(
+            _env_file=None,
+            spool=tmp_path,
+            disk_reserve_mb=0,
+            spool_budget_mb=128,
+            processor_concurrency=1,
+        )
+    )
+    async with TestClient(TestServer(app)) as client:
+        endpoint = f"/attempt/{attempt}"
+        post = asyncio.create_task(
+            client.post(
+                endpoint,
+                json={"url": "https://youtu.be/aqz-KE-bpKQ", "output": "auto", "limit": 25_000_000},
+            )
+        )
+        await asyncio.wait_for(ready.wait(), timeout=3)
+        async with client.delete(endpoint) as response:
+            assert response.status == 204
+        assert (tmp_path / attempt).is_dir()
+        resume.set()
+        response = await asyncio.wait_for(post, timeout=3)
+        assert response.status == 200
+        assert not (tmp_path / attempt).exists()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.instagram.com/p/fixture/",
+        "https://www.tiktok.com/@name/photo/123456789",
+        "https://www.facebook.com/users/videos/123456789",
+        "https://www.pinterest.com/pin/123456789/",
+    ],
+)
+def test_public_gallery_can_deliver_renditions_without_second_extraction(monkeypatch, tmp_path, url):
+    from unmarked import media_child
+    from unmarked.gallery import Attachment
+
+    def reject(*args, **kwargs):
+        pytest.fail("A gallery rendition should avoid secondary extraction")
+
+    items = [Attachment("https://cdn.example/public.mp4", "video")]
+    monkeypatch.setattr(media_child, "gallery_for", lambda *args: items)
+    monkeypatch.setattr(media_child, "YoutubeDL", reject)
+    monkeypatch.setattr(media_child, "fetch", lambda *args, **kwargs: None)
+    monkeypatch.setattr(media_child, "convert", lambda *args: {"kind": args[2]})
+    result = media_child.process(
+        {
+            "url": url,
+            "output": "auto",
+            "limit": 25_000_000,
+            "budget": 128_000_000,
+        },
+        tmp_path,
+        Config(_env_file=None),
+    )
+    assert result["files"] == [{"kind": "video"}]
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_gallery_preserves_provider_access_and_rate_limit_failures(monkeypatch, status):
+    from unmarked import gallery
+    from unmarked.errors import Code, Failure
+    from unmarked.urls import normalize
+
+    class Rejected:
+        subcategory = "post"
+
+        def __iter__(self):
+            response = SimpleNamespace(status_code=status)
+            raise gallery.exception.HttpError("provider response", response)
+
+    monkeypatch.setattr(gallery.extractor, "find", lambda _: Rejected())
+    with pytest.raises(Failure) as rejected:
+        gallery.gallery_items(normalize("https://www.instagram.com/p/fixture/"), "http://proxy.test", 1)
+    assert rejected.value.code == (Code.RATE if status == 429 else Code.RESTRICTED)
+
+
+def test_tiktok_single_rendition_can_follow_a_native_format_failure(monkeypatch, tmp_path):
+    from unmarked import media_child
+    from unmarked.errors import Code, Failure
+    from unmarked.gallery import Attachment
+
+    attempts = []
+
+    def native(_):
+        attempts.append("native")
+        raise Failure(Code.FORMAT)
+
+    def gallery(*_):
+        attempts.append("gallery")
+        return [Attachment("https://cdn.example/public.mp4", "video")]
+
+    monkeypatch.setattr(media_child, "YoutubeDL", native)
+    monkeypatch.setattr(media_child, "gallery_for", gallery)
+    monkeypatch.setattr(media_child, "fetch", lambda *args, **kwargs: None)
+    monkeypatch.setattr(media_child, "convert", lambda *args: {"kind": args[2]})
+    result = media_child.process(
+        {"url": "https://www.tiktok.com/@name/video/123456789", "output": "auto", "limit": 5, "budget": 10},
+        tmp_path,
+        Config(_env_file=None),
+    )
+    assert result["files"] == [{"kind": "video"}]
+    assert attempts == ["native", "gallery"]
 
 
 def test_resource_ceiling_reduces_admission_when_constrained():

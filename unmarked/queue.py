@@ -12,6 +12,8 @@ from unmarked.errors import Code, Failure
 FREE = "unmarked:queue:free"
 PREMIUM = "unmarked:queue:premium"
 RESERVATIONS = "unmarked:queue:reservations"
+DELAYED_FREE = "unmarked:queue:delayed:free"
+DELAYED_PREMIUM = "unmarked:queue:delayed:premium"
 
 
 class Queue:
@@ -30,6 +32,36 @@ class Queue:
     async def publish(self, job_id: str, premium: bool) -> None:
         await self.redis.zadd(PREMIUM if premium else FREE, {job_id: time()}, nx=True)
 
+    async def schedule(self, job_id: str, premium: bool, ready_at: float) -> None:
+        await self.redis.zadd(DELAYED_PREMIUM if premium else DELAYED_FREE, {job_id: ready_at})
+
+    async def discard(self, job_ids: list[str]) -> None:
+        if job_ids:
+            async with self.redis.pipeline() as commands:
+                for key in (FREE, PREMIUM, DELAYED_FREE, DELAYED_PREMIUM):
+                    commands.zrem(key, *job_ids)
+                await commands.execute()
+
+    async def promote_due(self) -> None:
+        await self.redis.eval(
+            """
+            local clock = redis.call('TIME')
+            local now = tonumber(clock[1]) + tonumber(clock[2]) / 1000000
+            for i = 1, 2 do
+                local due = redis.call('ZRANGEBYSCORE', KEYS[i], '-inf', now, 'LIMIT', 0, 128)
+                for _, id in ipairs(due) do
+                    redis.call('ZADD', KEYS[i + 2], 'NX', now, id)
+                    redis.call('ZREM', KEYS[i], id)
+                end
+            end
+            """,
+            4,
+            DELAYED_FREE,
+            DELAYED_PREMIUM,
+            FREE,
+            PREMIUM,
+        )
+
     async def publish_batch(self, jobs: list[tuple[str, bool]]) -> None:
         stamp = time()
         free = {job_id: stamp for job_id, premium in jobs if not premium}
@@ -43,26 +75,36 @@ class Queue:
                 await commands.execute()
 
     @asynccontextmanager
-    async def admission(self, limit: int):
+    async def admission(self, limit: int, *, platform: str = "", platform_limit: int = 0):
         reservation = uuid4().hex
         if not await self.redis.eval(
             """
             local clock = redis.call('TIME')
             local now = tonumber(clock[1])
+            if tonumber(ARGV[3]) > 0 then
+                local rate = redis.call('INCR', KEYS[6])
+                if rate == 1 then redis.call('EXPIRE', KEYS[6], 60) end
+                if rate > tonumber(ARGV[3]) then return 0 end
+            end
             redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
             local pending = redis.call('ZCARD', KEYS[1]) + redis.call('ZCARD', KEYS[2])
-                            + redis.call('ZCARD', KEYS[3])
+                            + redis.call('ZCARD', KEYS[3]) + redis.call('ZCARD', KEYS[4])
+                            + redis.call('ZCARD', KEYS[5])
             if pending >= tonumber(ARGV[1]) then return 0 end
             redis.call('ZADD', KEYS[3], now + 120, ARGV[2])
             redis.call('EXPIRE', KEYS[3], 121)
             return 1
             """,
-            3,
+            6,
             FREE,
             PREMIUM,
             RESERVATIONS,
+            DELAYED_FREE,
+            DELAYED_PREMIUM,
+            f"unmarked:rate:platform:{platform}",
             limit,
             reservation,
+            platform_limit,
         ):
             raise Failure(Code.RATE)
         try:

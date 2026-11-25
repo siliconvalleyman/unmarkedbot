@@ -189,6 +189,7 @@ async def main(args):
         await server.setup()
         await web.TCPSite(server, "127.0.0.1", args.port).start()
         config = Config(
+            _env_file=None,
             database_url=database,
             redis_url=redis,
             bot_token="12345:benchmark-only",

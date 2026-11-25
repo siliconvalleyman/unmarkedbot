@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import sys
@@ -14,13 +15,22 @@ from yt_dlp.utils import DownloadError, ExtractorError
 from unmarked.config import MB, Config
 from unmarked.errors import Code, Failure, extract_failure
 from unmarked.formats import Choice, choices, compatible, positive
-from unmarked.gallery import anonymous_http, attachment, gallery_items, resolve_link, threads_items
+from unmarked.gallery import (
+    Attachment,
+    anonymous_http,
+    attachment,
+    gallery_items,
+    resolve_link,
+    threads_items,
+)
 from unmarked.repository import digest
 from unmarked.transcode import audio_file, image_file, thumbnail, video_file
-from unmarked.urls import ADAPTERS, Mode, http_parts, normalize
+from unmarked.urls import ADAPTERS, Link, Mode, http_parts, normalize
 
 TIMINGS: ContextVar[dict[str, float] | None] = ContextVar("timings", default=None)
 BANDWIDTH: ContextVar[int] = ContextVar("bandwidth", default=0)
+FALLBACK_ERRORS = (Code.FORMAT, Code.UNAVAILABLE, Code.SIZE, Code.PROCESS)
+DIRECT_GALLERIES = {"instagram", "tiktok", "facebook", "pinterest"}
 
 
 @contextmanager
@@ -47,9 +57,9 @@ class Quiet:
 
 
 @phase("download")
-def fetch(session, url: str, target: Path, ceiling: int) -> None:
+def fetch(session, url: str, target: Path, ceiling: int, *, progress: Path | None = None) -> None:
     http_parts(url)
-    with session.get(url, stream=True, timeout=(10, 20)) as response:
+    with session.get(url, stream=True, timeout=(6, 14)) as response:
         http_parts(response.url)
         if response.status_code == 429:
             raise Failure(Code.RATE)
@@ -60,19 +70,54 @@ def fetch(session, url: str, target: Path, ceiling: int) -> None:
         if response.status_code != 200:
             raise Failure(Code.UNAVAILABLE)
         length = response.headers.get("content-length", "")
-        if length.isdecimal() and int(length) > ceiling:
+        total = int(length) if length.isdecimal() else 0
+        if total > ceiling:
             raise Failure(Code.SIZE)
         with target.open("wb") as output:
             count = 0
             rate = BANDWIDTH.get()
             started = time.monotonic()
+            updated = started
             for chunk in response.iter_content(262144):
                 count += len(chunk)
                 if count > ceiling:
                     raise Failure(Code.SIZE)
                 output.write(chunk)
+                current = time.monotonic()
+                if progress and total and current - updated >= 1:
+                    write_progress(progress, min(99, count * 100 // total))
+                    updated = current
                 if rate and (pause := count / rate - (time.monotonic() - started)) > 0:
                     time.sleep(pause)
+
+
+def write_progress(path: Path, value: int) -> None:
+    # A failed progress write cannot invalidate a completed fragment.
+    with contextlib.suppress(OSError):
+        path.write_text(str(value), encoding="ascii")
+
+
+def gallery_for(link: Link, session, config: Config) -> list[Attachment]:
+    with phase("metadata"):
+        if link.platform == "threads":
+            return threads_items(link, session, config.max_attachments)
+        return gallery_items(link, config.proxy_url, config.max_attachments)
+
+
+def gallery_files(items: list[Attachment], session, work: Path, limit: int, budget: int) -> list[dict]:
+    results = []
+    for index, item in enumerate(items):
+        remaining = budget - sum(path.stat().st_size for path in work.iterdir())
+        if remaining < limit:
+            raise Failure(Code.DISK)
+        ceiling = min(limit * 2, remaining) if len(items) == 1 and item.kind == "video" else limit
+        raw = work / f"source-{index}"
+        try:
+            fetch(session, item.url, raw, ceiling, progress=work / "progress")
+            results.append(convert(raw, None, item.kind, work, index, limit, len(items) == 1))
+        finally:
+            raw.unlink(missing_ok=True)
+    return results
 
 
 def process(request: dict, work: Path, config: Config) -> dict:
@@ -97,32 +142,38 @@ def process(request: dict, work: Path, config: Config) -> dict:
                     raise Failure(Code.FORMAT)
                 kind = direct_kind if mode == "auto" else mode
                 raw = work / "source"
-                fetch(session, link.url, raw, min(limit * (2 if kind in ("mp3", "m4a") else 1), budget // 2))
+                fetch(
+                    session,
+                    link.url,
+                    raw,
+                    min(limit * (2 if kind in ("mp3", "m4a") else 1), budget // 2),
+                    progress=work / "progress",
+                )
                 return {"media_id": media_id, "files": [convert(raw, None, kind, work, 0, limit, True)]}
         gallery = []
-        if mode in ("auto", "mp3") and adapter and adapter.gallery:
-            with phase("metadata"):
-                gallery = (
-                    threads_items(link, session, config.max_attachments)
-                    if link.platform == "threads"
-                    else gallery_items(link, config.proxy_url, config.max_attachments)
-                )
-        if gallery and mode == "auto" and (len(gallery) > 1 or gallery[0].kind == "photo"):
-            attachments = []
-            for index, item in enumerate(gallery):
-                if sum(path.stat().st_size for path in work.iterdir()) + limit > budget:
-                    raise Failure(Code.DISK)
-                raw = work / f"source-{index}"
-                fetch(session, item.url, raw, limit)
-                attachments.append(convert(raw, None, item.kind, work, index, limit, False))
-                raw.unlink()
-            return {"media_id": media_id, "files": attachments}
+        native_tiktok = link.platform == "tiktok" and "/video/" in urlsplit(link.url).path and mode == "auto"
+        if not native_tiktok and mode in ("auto", "mp3") and adapter and adapter.gallery:
+            gallery = gallery_for(link, session, config)
+        if gallery and mode == "auto":
+            if len(gallery) > 1 or gallery[0].kind == "photo":
+                return {"media_id": media_id, "files": gallery_files(gallery, session, work, limit, budget)}
+            if link.platform in DIRECT_GALLERIES:
+                try:
+                    return {
+                        "media_id": media_id,
+                        "files": gallery_files(gallery, session, work, limit, budget),
+                    }
+                except Failure as exc:
+                    if exc.code not in FALLBACK_ERRORS:
+                        raise
+                    # This rendition is unusable. Try the extractor's other public formats once.
+                    gallery = []
         if gallery and mode == "mp3":
             video = next((entry for entry in gallery if entry.kind == "video"), None)
             if video is None:
                 raise Failure(Code.FORMAT)
             raw = work / "source"
-            fetch(session, video.url, raw, min(limit * 3, budget // 2))
+            fetch(session, video.url, raw, min(limit * 3, budget // 2), progress=work / "progress")
             return {"media_id": media_id, "files": [convert(raw, None, mode, work, 0, limit, False)]}
 
         last_progress = 0.0
@@ -138,9 +189,7 @@ def process(request: dict, work: Path, config: Config) -> dict:
             timestamp = time.monotonic()
             if total and timestamp - last_progress >= 0.5:
                 last_progress = timestamp
-                temp = work / "progress.tmp"
-                temp.write_text(str(max(0, min(99, int(100 * downloaded / total)))), encoding="ascii")
-                temp.replace(work / "progress")
+                write_progress(work / "progress", max(0, min(99, int(100 * downloaded / total))))
 
         params = {
             "logger": Quiet(),
@@ -150,7 +199,7 @@ def process(request: dict, work: Path, config: Config) -> dict:
             "noplaylist": True,
             "playlistend": config.max_attachments,
             "proxy": config.proxy_url,
-            "socket_timeout": 18,
+            "socket_timeout": 14,
             "retries": 0,
             "fragment_retries": 0,
             "extractor_retries": 0,
@@ -177,9 +226,11 @@ def process(request: dict, work: Path, config: Config) -> dict:
                             "media_id": saved["media_id"],
                             "files": [download(downloader, saved["entry"], mode, work, 0, limit)],
                         }
-                    except (Failure, DownloadError, ExtractorError):
+                    except (Failure, DownloadError, ExtractorError) as exc:
                         # Signed transport URLs may expire or be withdrawn before the menu does.
-                        pass
+                        failure = exc if isinstance(exc, Failure) else extract_failure(str(exc))
+                        if failure.code not in (Code.NETWORK, Code.UNAVAILABLE, Code.FORMAT):
+                            raise
                 with phase("metadata"):
                     info = downloader.extract_info(link.url, download=False)
                 if not info or info.get("is_live"):
@@ -217,16 +268,19 @@ def process(request: dict, work: Path, config: Config) -> dict:
                 return {"media_id": media_id, "files": files}
         except (DownloadError, ExtractorError, Failure) as exc:
             failure = exc if isinstance(exc, Failure) else extract_failure(str(exc))
-            if (
-                not gallery
-                or mode != "auto"
-                or failure.code not in (Code.FORMAT, Code.UNAVAILABLE, Code.SIZE)
-            ):
+            if native_tiktok and failure.code in FALLBACK_ERRORS:
+                gallery = gallery_for(link, session, config)
+                if gallery:
+                    return {
+                        "media_id": media_id,
+                        "files": gallery_files(gallery, session, work, limit, budget),
+                    }
+            if not gallery or mode != "auto" or failure.code not in FALLBACK_ERRORS:
                 if failure is exc:
                     raise
                 raise failure from exc
             raw = work / "source"
-            fetch(session, gallery[0].url, raw, min(limit * 2, budget // 2))
+            fetch(session, gallery[0].url, raw, min(limit * 2, budget // 2), progress=work / "progress")
             return {
                 "media_id": media_id,
                 "files": [convert(raw, None, gallery[0].kind, work, 0, limit, True)],
@@ -279,7 +333,7 @@ def snapshot(info: dict, media_id: str, limit: int) -> dict | None:
         parts = [formats.get(key) for key in ids]
         if not parts or any(
             not fmt
-            or fmt.get("protocol") not in ("https", "http")
+            or fmt.get("protocol") not in ("https", "http", "m3u8_native")
             or any(name.lower() in ("authorization", "cookie") for name in fmt.get("http_headers", {}))
             for fmt in parts
         ):
@@ -378,6 +432,7 @@ def get_stream(ydl, entry: dict, formats: dict, option: Choice, main: Path, extr
 
 @phase("processing")
 def convert(raw: Path, audio: Path | None, kind: str, work: Path, index: int, limit: int, optimize: bool):
+    write_progress(work / "progress", -1)
     ext = {"photo": "jpg", "video": "mp4"}.get(kind, kind)
     output = work / f"media-{index}.{ext}"
     details: dict = {}

@@ -80,6 +80,8 @@ class Repository:
         self.engine = create_async_engine(
             config.database_url,
             pool_pre_ping=True,
+            pool_timeout=4,
+            connect_args={"timeout": 5, "command_timeout": 12, "server_settings": {"lock_timeout": "5000"}},
             pool_size=config.database_pool_size,
             max_overflow=config.database_pool_overflow,
         )
@@ -254,6 +256,7 @@ class Repository:
                 if not user.credits:
                     raise Failure(Code.LIMIT)
                 user.credits -= 1
+            queued = now()
             job = Job(
                 id=uuid4().hex,
                 user_id=user_id,
@@ -266,6 +269,8 @@ class Repository:
                 status_message=status_message,
                 reserved_day=day,
                 reserved_credit=credit,
+                queued_at=queued,
+                deadline_at=queued + timedelta(seconds=self.config.job_timeout),
             )
             db.add(job)
             return job
@@ -296,6 +301,8 @@ class Repository:
             job.status_message = message_id
             job.state = "queued"
             job.available_at = now()
+            job.queued_at = job.available_at
+            job.deadline_at = job.available_at + timedelta(seconds=self.config.job_timeout)
             job.attempt = 0
             return job
 
@@ -316,6 +323,9 @@ class Repository:
                     attempt=Job.attempt + 1,
                     lease_owner=owner,
                     lease_until=current + timedelta(seconds=self.config.lease_seconds),
+                    deadline_at=func.coalesce(
+                        Job.deadline_at, current + timedelta(seconds=self.config.job_timeout)
+                    ),
                 )
                 .returning(Job)
             )
@@ -357,6 +367,21 @@ class Repository:
             )
             return [(row.id, row.premium) for row in rows]
 
+    async def expire_queued_jobs(self) -> list[tuple[Job, str]]:
+        async with self.sessions.begin() as db:
+            rows = await db.execute(
+                select(Job, UserSetting.language)
+                .outerjoin(UserSetting, UserSetting.user_id == Job.user_id)
+                .where(Job.state == "queued", Job.deadline_at <= now())
+                .order_by(Job.deadline_at)
+                .limit(16)
+                .with_for_update(of=Job, skip_locked=True)
+            )
+            expired = [(job, lang or "ru") for job, lang in rows]
+            for job, _ in expired:
+                await self._terminal(db, job, "failed", Code.TIMEOUT)
+            return expired
+
     async def wait_for_selection(
         self,
         job_id: str,
@@ -383,15 +408,26 @@ class Repository:
             job = await self.owned(db, job_id, owner)
             job.delivered = items
 
-    async def retry(self, job_id: str, owner: str, seconds: int) -> bool:
+    async def retry(
+        self,
+        job_id: str,
+        owner: str,
+        seconds: float,
+        *,
+        deferred: bool = False,
+    ) -> datetime | None:
         async with self.sessions.begin() as db:
             job = await self.owned(db, job_id, owner)
             if job.cancel_requested:
-                return False
+                return None
             job.state = "queued"
             job.available_at = now() + timedelta(seconds=seconds)
+            if job.deadline_at and job.available_at > job.deadline_at:
+                job.available_at = job.deadline_at
+            if deferred:
+                job.attempt = max(0, job.attempt - 1)
             job.lease_owner = job.lease_until = None
-            return True
+            return job.available_at
 
     async def _release(self, db: AsyncSession, job: Job) -> None:
         if job.reserved_day is None:

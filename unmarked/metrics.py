@@ -12,10 +12,13 @@ BOUNDS = (10, 25, 50, 100, 200, 300, 500, 750, 1000, 2000, 5000, 10000, 30000, 6
 STAGES = {
     "ack": "Link acknowledgement",
     "queue": "Queue wait",
+    "processor_wait": "Processor slot wait",
+    "processor_rpc": "Processor request",
     "metadata": "Metadata extraction",
     "download": "Media download",
     "processing": "Media processing",
     "upload": "Telegram delivery",
+    "upload_wait": "Telegram pacing wait",
     "total": "Total delivery",
 }
 
@@ -28,6 +31,9 @@ class Metrics:
     def __init__(self, redis):
         self.redis = redis
         self.pending: Counter[str] = Counter()
+
+    def count(self, label: str) -> None:
+        self.pending[f"count:{label}"] += 1
 
     def observe(self, stage: str, seconds: float) -> None:
         if stage in STAGES and math.isfinite(seconds):
@@ -85,6 +91,10 @@ async def performance_summary(redis) -> str:
     hit, miss = merged["cache:hit"], merged["cache:miss"]
     if hit + miss:
         lines.append(f"File-ID cache  {hit} / {hit + miss} · {hit / (hit + miss):.1%}")
+    if merged["count:cold_deferred"]:
+        lines.append(f"Cold lane deferrals  {merged['count:cold_deferred']}")
+    if merged["count:coalesced"]:
+        lines.append(f"Shared download waits  {merged['count:coalesced']}")
     for name in sorted({field.split(":")[1] for field in merged if field.startswith("platform:")}):
         ok, failed = merged[f"platform:{name}:ok"], merged[f"platform:{name}:failed"]
         lines.append(f"{name} failures  {failed} / {ok + failed} · {failed / (ok + failed):.1%}")

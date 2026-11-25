@@ -12,13 +12,19 @@ from unmarked.errors import Code, Failure
 LOCAL_PROTOCOLS = "file"
 LOCAL_FORMATS = "mov,matroska,webm,mp3,aac,ogg,wav,flac,mpegts,avi,mpeg,asf,flv"
 THREADS = str(max(1, min(4, int(os.getenv("UNMARKED_FFMPEG_THREADS", "2")))))
+TOOL_TIMEOUT = int(os.getenv("UNMARKED_MEDIA_TOOL_TIMEOUT", "150"))
 FFMPEG = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-filter_threads", THREADS]
 Image.MAX_IMAGE_PIXELS = 40_000_000
 
 
 def execute(args: list[str]) -> bytes:
     try:
-        return subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+        timeout = min(20, TOOL_TIMEOUT) if args[0] == "ffprobe" else TOOL_TIMEOUT
+        return subprocess.run(
+            args, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout
+        ).stdout
+    except subprocess.TimeoutExpired as exc:
+        raise Failure(Code.TIMEOUT) from exc
     except (OSError, subprocess.CalledProcessError) as exc:
         raise Failure(Code.PROCESS) from exc
 
@@ -124,11 +130,25 @@ def video_file(source: Path, audio: Path | None, output: Path, limit: int, optim
     audio_codec = (
         ["-c:a", "copy"] if track and track["codec_name"] == "aac" else ["-c:a", "aac", "-b:a", "128k"]
     )
+    fit = optimize and duration > 0
+    available_rate = int(limit * 8 * 0.93 / duration) if fit else 0
+    if not can_copy and fit:
+        audio_rate = 0
+        if track:
+            audio_rate = 128_000
+            if track["codec_name"] == "aac":
+                audio_rate = max(audio_rate, int(track.get("bit_rate") or audio_rate))
+                if audio and not track.get("bit_rate"):
+                    audio_rate = max(audio_rate, int(audio.stat().st_size * 8 / duration))
+        video_rate = available_rate - audio_rate
+        if video_rate > 90_000:
+            # Keep quality-based encoding while preventing a full oversized first pass.
+            video_codec.extend(["-maxrate", str(video_rate), "-bufsize", str(video_rate)])
     common = [*FFMPEG, *paths, *mapping, "-map_metadata", "-1", "-movflags", "+faststart"]
     execute([*common, *video_codec, *audio_codec, str(output)])
     encoded = not can_copy
-    if output.stat().st_size > limit and optimize and duration > 0:
-        video_rate = int(limit * 8 * 0.93 / duration) - 100_000
+    if output.stat().st_size > limit and fit:
+        video_rate = available_rate - (100_000 if track else 0)
         if video_rate > 90_000:
             encoded = True
             execute(
@@ -140,7 +160,7 @@ def video_file(source: Path, audio: Path | None, output: Path, limit: int, optim
                     "-maxrate",
                     str(video_rate),
                     "-bufsize",
-                    str(video_rate * 2),
+                    str(video_rate),
                     "-c:a",
                     "aac",
                     "-b:a",

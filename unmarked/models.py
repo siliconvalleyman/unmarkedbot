@@ -73,11 +73,14 @@ class Job(Base):
     lease_owner: Mapped[str | None] = mapped_column(String(32))
     lease_until: Mapped[datetime | None] = mapped_column(TIMESTAMP)
     available_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
+    deadline_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    queued_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(TIMESTAMP, index=True)
     __table_args__ = (
         Index("ix_jobs_dispatch", "state", "available_at"),
         Index("ix_jobs_lease", "state", "lease_until"),
+        Index("ix_jobs_deadline", "state", "deadline_at"),
         Index("ix_jobs_duplicate", "user_id", "state"),
     )
 

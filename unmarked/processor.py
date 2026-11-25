@@ -5,7 +5,6 @@ import os
 import re
 import shutil
 import signal
-import subprocess
 import sys
 import time
 from collections import OrderedDict
@@ -43,6 +42,47 @@ def disk_exceeded(path: Path, ceiling: int, reserve: int) -> bool:
     return False
 
 
+def stale_attempts(spool: Path, protected: frozenset[Path], max_age: float) -> list[Path]:
+    deadline = time.time() - max_age
+    stale = []
+    for path in spool.iterdir():
+        if path not in protected and ID.fullmatch(path.name) and not path.is_symlink():
+            with contextlib.suppress(FileNotFoundError):
+                if path.stat().st_mtime < deadline:
+                    stale.append(path)
+    return stale
+
+
+async def terminate(process: asyncio.subprocess.Process) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        if os.name == "nt":
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill",
+                    "/T",
+                    "/F",
+                    "/PID",
+                    str(process.pid),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                try:
+                    await asyncio.wait_for(killer.wait(), timeout=3)
+                except TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        killer.kill()
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(killer.wait(), timeout=1)
+            except OSError:
+                pass
+            if process.returncode is None:
+                process.kill()
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(process.wait(), timeout=2)
+
+
 async def run_child(request: dict, path: Path, config: Config) -> dict:
     env = {
         "PATH": os.environ.get("PATH", ""),
@@ -56,6 +96,7 @@ async def run_child(request: dict, path: Path, config: Config) -> dict:
         "MAX_ATTACHMENTS": str(config.max_attachments),
         "GENERIC_HOSTS": config.generic_hosts,
         "UNMARKED_FFMPEG_THREADS": str(request.get("threads", 2)),
+        "UNMARKED_MEDIA_TOOL_TIMEOUT": str(config.media_tool_timeout),
     }
     p = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -70,7 +111,12 @@ async def run_child(request: dict, path: Path, config: Config) -> dict:
     )
     communicate = asyncio.create_task(p.communicate(json.dumps(request).encode()))
     try:
-        async with asyncio.timeout(config.download_timeout):
+        timeout = (
+            min(config.inspection_timeout, config.download_timeout)
+            if request["output"] == "inspect"
+            else config.download_timeout
+        )
+        async with asyncio.timeout(timeout):
             while True:
                 done, _ = await asyncio.wait([communicate], timeout=1)
                 if done:
@@ -86,20 +132,8 @@ async def run_child(request: dict, path: Path, config: Config) -> dict:
     except TimeoutError:
         return {"error": Code.TIMEOUT.value}
     finally:
-        if p.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                if os.name != "nt":
-                    os.killpg(p.pid, signal.SIGKILL)
-                else:
-                    await asyncio.to_thread(
-                        subprocess.run,
-                        ["taskkill", "/T", "/F", "/PID", str(p.pid)],
-                        capture_output=True,
-                        check=False,
-                    )
-                    if p.returncode is None:
-                        p.kill()
-            await p.wait()
+        if p.returncode is None or (os.name != "nt" and not communicate.done()):
+            await terminate(p)
         if not communicate.done():
             communicate.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -112,6 +146,7 @@ def make_app(config: Config) -> web.Application:
     spool.mkdir(exist_ok=True, parents=True)
     capacity = asyncio.Semaphore(config.processor_concurrency)
     active: set[Path] = set()
+    cleanup_requested: set[Path] = set()
     snapshots: OrderedDict[str, tuple[float, dict]] = OrderedDict()
     sample: Resources | None = None
     slot_limit = config.processor_concurrency
@@ -146,12 +181,22 @@ def make_app(config: Config) -> web.Application:
                 return web.json_response({"error": Code.DISK.value})
             if len(active) >= slot_limit:
                 return web.json_response({"error": Code.RATE.value})
-            try:
-                path.mkdir(mode=0o750)
-            except FileExistsError as exc:
-                raise web.HTTPConflict() from exc
+            if path in active:
+                raise web.HTTPConflict()
             active.add(path)
+            created = keep = False
+            mkdir = asyncio.create_task(asyncio.to_thread(path.mkdir, mode=0o750))
             try:
+                try:
+                    await asyncio.shield(mkdir)
+                    created = True
+                except FileExistsError as exc:
+                    raise web.HTTPConflict() from exc
+                except asyncio.CancelledError:
+                    with contextlib.suppress(OSError):
+                        await mkdir
+                        created = True
+                    raise
                 rate = config.processor_bandwidth_mbps * 125_000 // config.processor_concurrency
                 threads = max(1, min(4, int(sample.cores / max(1, slot_limit))))
                 fragments = (
@@ -180,15 +225,22 @@ def make_app(config: Config) -> web.Application:
                         snapshots.move_to_end(link.url)
                         while len(snapshots) > 192:
                             snapshots.popitem(last=False)
+                keep = "files" in result or bool(result.get("poster"))
                 return web.json_response(result)
             except (OSError, ValueError):
                 return web.json_response({"error": Code.PROCESS.value})
             finally:
                 active.discard(path)
+                remove_requested = path in cleanup_requested
+                cleanup_requested.discard(path)
+                if created and (remove_requested or not keep):
+                    await asyncio.to_thread(shutil.rmtree, path, True)
 
     async def remove(req):
         path = work_path(spool, req.match_info["attempt"])
-        if path not in active and path.is_dir() and not path.is_symlink():
+        if path in active:
+            cleanup_requested.add(path)
+        else:
             await asyncio.to_thread(shutil.rmtree, path, True)
         return web.Response(status=204)
 
@@ -199,18 +251,12 @@ def make_app(config: Config) -> web.Application:
                 for url, entry in list(snapshots.items()):
                     if entry[0] <= time.monotonic():
                         snapshots.pop(url, None)
-                max_age = config.download_timeout + config.telegram_timeout * config.max_attachments + 600
-                for path in spool.iterdir():
-                    try:
-                        if (
-                            ID.fullmatch(path.name)
-                            and path not in active
-                            and not path.is_symlink()
-                            and time.time() - path.stat().st_mtime > max_age
-                        ):
-                            await asyncio.to_thread(shutil.rmtree, path, True)
-                    except FileNotFoundError:
-                        continue
+                expired = await asyncio.to_thread(
+                    stale_attempts, spool, frozenset(active), config.job_timeout + 120
+                )
+                for path in expired:
+                    if path not in active:
+                        await asyncio.to_thread(shutil.rmtree, path, True)
 
         task = asyncio.create_task(loop())
         yield

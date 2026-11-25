@@ -134,6 +134,14 @@ def gallery_items(link: Link, proxy: str, count: int) -> list[Attachment]:
                     results.append(item)
                 if len(results) >= count:
                     break
+    except exception.HttpError as exc:
+        if exc.status == 429:
+            raise Failure(Code.RATE) from exc
+        if exc.status in (401, 403) or isinstance(exc, exception.ChallengeError):
+            raise Failure(Code.RESTRICTED) from exc
+        return []
+    except (exception.AuthenticationError, exception.AuthorizationError) as exc:
+        raise Failure(Code.RESTRICTED) from exc
     except (exception.GalleryDLException, requests.RequestException, KeyError, ValueError):
         return []
     return results
