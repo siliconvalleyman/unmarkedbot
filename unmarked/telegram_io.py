@@ -10,15 +10,26 @@ from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.methods import SendAudio, SendDocument, SendPhoto, SendVideo
+from aiogram.methods import SendAudio, SendDocument, SendMediaGroup, SendPhoto, SendVideo
 from aiogram.methods.base import TelegramMethod, TelegramType
-from aiogram.types import InlineKeyboardMarkup, InputFile, Message
+from aiogram.types import (
+    InlineKeyboardMarkup,
+    InputFile,
+    InputMediaAudio,
+    InputMediaDocument,
+    InputMediaLivePhoto,
+    InputMediaPhoto,
+    InputMediaVideo,
+    Message,
+)
 
 from unmarked.config import Config
 from unmarked.errors import Code, Failure
 from unmarked.interface import Screen
 
-FILE_NAME = re.compile(r"^(?:media-\d+\.(?:mp4|jpg|m4a|mp3|mka)|thumb-\d+\.jpg|progress)$")
+FILE_NAME = re.compile(
+    r"^(?:media-\d+\.(?:mp4|jpg|png|webp|gif|avif|bmp|m4a|mp3|mka)|thumb-\d+\.jpg|progress)$"
+)
 MEDIA_METHODS = {SendAudio: "audio", SendDocument: "document", SendPhoto: "photo", SendVideo: "video"}
 STATUS_TIMEOUT = 0.8
 
@@ -37,6 +48,12 @@ class TelegramSession(AiohttpSession):
         if timeout is None and (field := MEDIA_METHODS.get(type(method))):
             if isinstance(getattr(method, field), InputFile):
                 timeout = self.upload_timeout
+        if (
+            timeout is None
+            and isinstance(method, SendMediaGroup)
+            and any(isinstance(item.media, InputFile) for item in method.media)
+        ):
+            timeout = self.upload_timeout
         return await super().make_request(bot, method, timeout)
 
 
@@ -180,11 +197,57 @@ async def send_item(
         message = await bot.send_document(chat, value, caption=caption)
     else:
         raise Failure(Code.PROCESS)
-    media = message.photo[-1] if message.photo else getattr(message, kind)
+    return message, receipt(message, item)
+
+
+def receipt(message: Message, item: dict) -> dict:
+    kind = item["kind"]
+    media = (message.photo[-1] if message.photo else None) if kind == "photo" else getattr(message, kind)
+    if media is None:
+        raise Failure(Code.UPLOAD)
     result = {k: item[k] for k in ("kind", "size", "width", "height", "duration", "has_audio") if k in item}
     result["id"] = media.file_id
     result["message_id"] = message.message_id
-    return message, result
+    return result
+
+
+def group_kind(item: dict) -> str:
+    return "visual" if item["kind"] in ("photo", "video") else item["kind"]
+
+
+async def send_group(
+    bot: Bot, chat: int, items: list[dict], folder: Path | None, limit: int, timings: dict[str, float]
+) -> list[dict]:
+    media: list[
+        InputMediaPhoto | InputMediaVideo | InputMediaAudio | InputMediaDocument | InputMediaLivePhoto
+    ] = []
+    for item in items:
+        kind = item["kind"]
+        value = SpoolInput(folder, item["path"], limit, timings) if folder else item["id"]
+        if kind == "photo":
+            media.append(InputMediaPhoto(media=value))
+        elif kind == "video":
+            thumb = item.get("thumbnail")
+            media.append(
+                InputMediaVideo(
+                    media=value,
+                    supports_streaming=True,
+                    width=item.get("width"),
+                    height=item.get("height"),
+                    duration=item.get("duration"),
+                    thumbnail=SpoolInput(folder, thumb, 200_000, timings) if folder and thumb else None,
+                )
+            )
+        elif kind == "audio":
+            media.append(InputMediaAudio(media=value))
+        elif kind == "document":
+            media.append(InputMediaDocument(media=value))
+        else:
+            raise Failure(Code.PROCESS)
+    messages = await bot.send_media_group(chat, media)
+    if len(messages) != len(items):
+        raise Failure(Code.UPLOAD)
+    return [receipt(message, item) for message, item in zip(messages, items, strict=True)]
 
 
 def stale_file(exc: TelegramBadRequest) -> bool:

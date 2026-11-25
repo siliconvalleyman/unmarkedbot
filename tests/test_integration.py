@@ -280,6 +280,7 @@ async def telegram_ui(services, monkeypatch):
         EditMessageText,
         GetMe,
         SendAudio,
+        SendMediaGroup,
         SendMessage,
         SendPhoto,
         SendVideo,
@@ -312,6 +313,26 @@ async def telegram_ui(services, monkeypatch):
         if isinstance(method, DeleteMessage):
             messages.pop((method.chat_id, method.message_id), None)
             return True
+        if isinstance(method, SendMediaGroup):
+            album = []
+            for index, item in enumerate(method.media):
+                kind = item.type.value
+                message_id = next(outgoing)
+                record = {
+                    "message_id": message_id,
+                    "media_group_id": "album",
+                    "date": int(now().timestamp()),
+                    "chat": chat(method.chat_id),
+                }
+                media = {"file_id": f"album-{index}-{kind}", "file_unique_id": f"{index}-{kind}"}
+                if kind in ("photo", "video"):
+                    media.update(width=640, height=360)
+                if kind in ("audio", "video"):
+                    media["duration"] = 3
+                record[kind] = [media] if kind == "photo" else media
+                messages[method.chat_id, message_id] = record
+                album.append(Message.model_validate(record, context={"bot": bot}))
+            return album
         editing = isinstance(method, (EditMessageCaption, EditMessageMedia, EditMessageText))
         message_id = method.message_id if editing else next(outgoing)
         key = method.chat_id, message_id
@@ -387,6 +408,61 @@ async def telegram_ui(services, monkeypatch):
         )
     finally:
         await bot.session.close()
+
+
+async def test_multilink_aliases_keep_one_album_and_reuse_telegram_files(services, telegram_ui, monkeypatch):
+    import asyncio
+
+    from aiogram.methods import SendMediaGroup
+    from aiohttp import ClientSession
+
+    from unmarked.worker import Worker
+
+    repo, queue = services
+    ui = telegram_ui
+    pin = "https://www.pinterest.com/pin/42/"
+    user = 809
+    urls = f"One https://pin.it/demo, invalid https://example.org/page, duplicate {pin} and {OTHER}"
+    pin_media = [
+        {"kind": "photo", "path": "media-0.jpg", "size": 12},
+        {"kind": "video", "path": "media-1.mp4", "size": 15},
+        {"kind": "photo", "path": "media-2.png", "size": 30},
+    ]
+
+    async def extract(_endpoint, _folder, job, _lang):
+        if job.url != pin:
+            raise Failure(Code.UNAVAILABLE)
+        return {"media_id": "pinterest-42", "files": pin_media}
+
+    async with ClientSession() as http:
+        monkeypatch.setattr(http, "delete", MagicMock())
+        worker = Worker(repo.config, repo, queue, ui.bot, http)
+        processor = AsyncMock(side_effect=extract)
+        monkeypatch.setattr(worker, "request", processor)
+        monkeypatch.setattr(worker, "resolve", AsyncMock(return_value=normalize(pin)))
+        await ui.feed(user, urls)
+        submitted = [await queue.next() for _ in range(3)]
+        assert [(await repo.job(job_id)).url for job_id in submitted] == ["https://pin.it/demo", pin, OTHER]
+        await asyncio.gather(*(worker.run_one(job_id) for job_id in submitted))
+        jobs = [await repo.job(job_id) for job_id in submitted]
+        assert sorted(job.state for job in jobs) == ["failed", "failed", "success"]
+        assert processor.await_count == 2
+        first = [call for call in ui.calls if isinstance(call, SendMediaGroup)]
+        assert len(first) == 1
+        assert [media.type for media in first[0].media] == ["photo", "video", "photo"]
+        assert all(not isinstance(media.media, str) for media in first[0].media)
+        assert all((user, job.status_message) not in ui.messages for job in jobs[:2])
+
+        await ui.feed(user + 1, pin)
+        cached = await queue.next()
+        await worker.run_one(cached)
+        assert (await repo.job(cached)).state == "success" and processor.await_count == 2
+        sends = [call for call in ui.calls if isinstance(call, SendMediaGroup)]
+        assert [media.media for media in sends[-1].media] == [
+            "album-0-photo",
+            "album-1-video",
+            "album-2-photo",
+        ]
 
 
 async def test_russian_navigation_and_admin_panels_edit_in_place(services, telegram_ui):

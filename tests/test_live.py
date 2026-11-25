@@ -61,6 +61,10 @@ async def test_live_media_and_optional_telegram_delivery():
                         assert (folder / item["path"]).stat().st_size == item["size"]
                         if case.get("kind"):
                             assert item["kind"] == case["kind"]
+                        if case.get("height"):
+                            assert item["height"] == case["height"]
+                        if case.get("min_bytes"):
+                            assert item["size"] >= case["min_bytes"]
                         if chat and bot:
                             _, uploaded = await send_item(bot, int(chat), item, folder, limit)
                             _, reused = await send_item(bot, int(chat), uploaded, None, limit)

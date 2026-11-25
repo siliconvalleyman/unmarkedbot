@@ -40,12 +40,14 @@ from unmarked.telegram_io import (
     SpoolInput,
     bot_for,
     erase,
+    group_kind,
     remove_buttons,
+    send_group,
     send_item,
     stale_file,
     status,
 )
-from unmarked.urls import Mode, normalize
+from unmarked.urls import Mode, needs_resolution, normalize
 
 TRANSIENT = (RedisError, SQLAlchemyError, TelegramAPIError, ClientError, OSError, TimeoutError)
 PROGRESS_INTERVAL = 8
@@ -114,6 +116,32 @@ class Worker:
             if remaining <= 0:
                 raise Failure(Code.TIMEOUT)
             async with asyncio.timeout(remaining):
+                link = normalize(job.url, self.config.extra_hosts)
+                if needs_resolution(link):
+                    started = perf_counter()
+                    try:
+                        target = await self.resolve(link)
+                    finally:
+                        self.metrics.observe("short_redirect", perf_counter() - started)
+                    lang, denial = await self.repo.worker_access(job.user_id, target.platform)
+                    if denial:
+                        raise Failure(denial)
+                    output = job.output
+                    if output in ("auto", "inspect", "m4a"):
+                        native = "inspect" if link.mode == Mode.FORMATS else link.mode.value
+                        if output == native:
+                            output = "inspect" if target.mode == Mode.FORMATS else target.mode.value
+                    job = await self.repo.retarget(job.id, owner, target, output)
+                if origin := (job.metadata_json or {}).get("source_message"):
+                    key = "unmarked:message-media:" + digest(
+                        str(job.user_id), str(origin), job.url, job.output
+                    )
+                    if not await self.queue.redis.set(key, job.id, ex=self.config.job_timeout, nx=True):
+                        if await self.queue.redis.get(key) not in (None, job.id):
+                            await self.repo.finish(job.id, owner, Code.DUPE)
+                            await erase(self.bot, job.user_id, job.status_message)
+                            self.metrics.count("duplicate_message_media")
+                            return
                 await self.guarded(job, owner, lang)
             return
         except ColdLaneFull:
@@ -158,6 +186,27 @@ class Worker:
         if job.menu_message and job.menu_message != job.status_message:
             await remove_buttons(self.bot, job.user_id, job.menu_message)
         await self.failure_status(job, lang, code)
+
+    async def resolve(self, link):
+        key = "unmarked:redirect:" + digest(link.url)
+        cached = await self.cache.document(key)
+        entry = cached
+        if not entry:
+            async with self.http.post(
+                f"{self.config.processor_url}/resolve",
+                json={"url": link.url},
+                timeout=ClientTimeout(total=12, connect=3),
+            ) as response:
+                response.raise_for_status()
+                entry = await response.json()
+            if "error" in entry:
+                raise Failure(Code(entry["error"]), retry_after=entry.get("retry_after", 0))
+        target = normalize(entry["url"], self.config.extra_hosts)
+        if needs_resolution(target) or link.platform not in ("redirect", target.platform):
+            raise Failure(Code.RESTRICTED)
+        if target.platform != "direct" and not cached:
+            await self.cache.put(key, entry, 60)
+        return target
 
     async def progress_status(self, job, lang: str, phase: str, *, transfer: TransferProgress | None = None):
         await status(
@@ -433,51 +482,90 @@ class Worker:
                 await asyncio.gather(uploading, return_exceptions=True)
 
     async def deliver_items(self, job, owner, items, folder, lang):
-        if len(job.delivered) > len(items):
+        start = len(job.delivered)
+        if start > len(items) or any(
+            items[index]["kind"] != value["kind"] for index, value in enumerate(job.delivered)
+        ):
             raise Failure(Code.UNAVAILABLE)
-        for index, item in enumerate(items):
-            if index < len(job.delivered):
-                if job.delivered[index]["kind"] != item["kind"]:
-                    raise Failure(Code.UNAVAILABLE)
-                continue
+        index = start
+        while index < len(items):
+            end = index + 1
+            while end < min(index + 10, len(items)) and group_kind(items[end]) == group_kind(items[index]):
+                end += 1
+            batch = items[index:end]
+            if len(batch) > 1:
+                try:
+                    receipts = await self.deliver_batch(job, owner, batch, folder)
+                except TelegramEntityTooLarge:
+                    pass
+                except TelegramBadRequest as exc:
+                    if stale_file(exc):
+                        raise
+                else:
+                    await self.record_delivery(job, owner, receipts, end < len(items))
+                    index = end
+                    continue
+            for item in batch:
+                await self.deliver_single(job, owner, item, folder, lang, len(items) == 1)
+                index += 1
+                if index < len(items):
+                    await self.repo.media_checkpoint(job.id, owner, job.delivered)
+
+    async def wait_to_send(self, job, owner, items, folder):
+        for item in items:
             if folder is not None and item["size"] > self.config.upload_bytes:
                 raise Failure(Code.SIZE)
-            waiting = perf_counter()
-            await self.queue.pace_media(self.cache.namespace, self.config.media_sends_per_second)
-            self.metrics.observe("upload_wait", perf_counter() - waiting)
-            if not await self.repo.heartbeat(job.id, owner):
-                raise Failure(Code.CANCELLED)
-            markup = None
-            if len(items) == 1 and item.get("kind") == "video" and item.get("has_audio"):
-                with contextlib.suppress(RedisError, OSError, TimeoutError):
-                    async with asyncio.timeout(0.4):
-                        await self.queue.redis.set(
-                            f"unmarked:convert:{job.id}",
-                            json.dumps({"user": job.user_id, "source": job.url}),
-                            ex=self.config.cache_days * 86400,
-                        )
-                    markup = keyboard([[action(lang, "convert", f"m:{job.id}")]])
-            started = perf_counter()
-            timings: dict[str, float] = {}
-            try:
-                caption = media_caption(lang, item, job.output) if len(items) == 1 else None
-                _, file_id = await send_item(
-                    self.bot,
-                    job.user_id,
-                    item,
-                    folder,
-                    self.config.upload_bytes,
-                    markup=markup,
-                    caption=caption,
-                    timings=timings,
-                )
-            finally:
-                self.metrics.observe("upload", perf_counter() - started)
-                for stage, elapsed in timings.items():
-                    self.metrics.observe(stage, elapsed)
-            job.delivered = [*job.delivered, file_id]
-            if index < len(items) - 1:
-                await self.repo.media_checkpoint(job.id, owner, job.delivered)
+        waiting = perf_counter()
+        await self.queue.pace_media(self.cache.namespace, self.config.media_sends_per_second, len(items))
+        self.metrics.observe("upload_wait", perf_counter() - waiting)
+        if not await self.repo.heartbeat(job.id, owner):
+            raise Failure(Code.CANCELLED)
+
+    @contextlib.contextmanager
+    def measure_upload(self):
+        started = perf_counter()
+        timings: dict[str, float] = {}
+        try:
+            yield timings
+        finally:
+            self.metrics.observe("upload", perf_counter() - started)
+            for stage, elapsed in timings.items():
+                self.metrics.observe(stage, elapsed)
+
+    async def deliver_batch(self, job, owner, items, folder):
+        await self.wait_to_send(job, owner, items, folder)
+        with self.measure_upload() as timings:
+            return await send_group(self.bot, job.user_id, items, folder, self.config.upload_bytes, timings)
+
+    async def record_delivery(self, job, owner, receipts, checkpoint):
+        job.delivered = [*job.delivered, *receipts]
+        if checkpoint:
+            await self.repo.media_checkpoint(job.id, owner, job.delivered)
+
+    async def deliver_single(self, job, owner, item, folder, lang, only):
+        await self.wait_to_send(job, owner, [item], folder)
+        markup = None
+        if only and item["kind"] == "video" and item.get("has_audio"):
+            with contextlib.suppress(RedisError, OSError, TimeoutError):
+                async with asyncio.timeout(0.4):
+                    await self.queue.redis.set(
+                        f"unmarked:convert:{job.id}",
+                        json.dumps({"user": job.user_id, "source": job.url}),
+                        ex=self.config.cache_days * 86400,
+                    )
+                markup = keyboard([[action(lang, "convert", f"m:{job.id}")]])
+        with self.measure_upload() as timings:
+            _, receipt = await send_item(
+                self.bot,
+                job.user_id,
+                item,
+                folder,
+                self.config.upload_bytes,
+                markup=markup,
+                caption=media_caption(lang, item, job.output) if only else None,
+                timings=timings,
+            )
+        job.delivered = [*job.delivered, receipt]
 
     async def complete(self, job, owner, lang, media_id, *, cached, cache_key=None):
         if cached:

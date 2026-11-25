@@ -225,7 +225,7 @@ def test_public_gallery_can_deliver_renditions_without_second_extraction(monkeyp
     items = [Attachment("https://cdn.example/public.mp4", "video")]
     monkeypatch.setattr(media_child, "gallery_for", lambda *args: items)
     monkeypatch.setattr(media_child, "youtube_dl", reject)
-    monkeypatch.setattr(media_child, "fetch", lambda *args, **kwargs: None)
+    monkeypatch.setattr(media_child, "fetch", lambda *args, **kwargs: "video/mp4")
     monkeypatch.setattr(media_child, "convert", lambda *args: {"kind": args[2]})
     result = media_child.process(
         {
@@ -278,7 +278,7 @@ def test_tiktok_single_rendition_can_follow_a_native_format_failure(monkeypatch,
 
     monkeypatch.setattr(media_child, "youtube_dl", native)
     monkeypatch.setattr(media_child, "gallery_for", gallery)
-    monkeypatch.setattr(media_child, "fetch", lambda *args, **kwargs: None)
+    monkeypatch.setattr(media_child, "fetch", lambda *args, **kwargs: "video/mp4")
     monkeypatch.setattr(media_child, "convert", lambda *args: {"kind": args[2]})
     result = media_child.process(
         {"url": "https://www.tiktok.com/@name/video/123456789", "output": "auto", "limit": 5, "budget": 10},

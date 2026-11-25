@@ -4,6 +4,7 @@ import json
 import re
 import socket
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from time import monotonic, perf_counter
 from urllib.parse import urlunsplit
 
@@ -12,6 +13,7 @@ from unmarked.errors import Failure, configure_logging, log
 from unmarked.urls import http_parts, public_address
 
 HEADER = re.compile(rb"^[!#$%&'*+.^_`|~0-9a-zA-Z-]+$")
+IDLE_SECONDS = 60
 HOP_HEADERS = {
     b"host",
     b"connection",
@@ -161,16 +163,42 @@ def parse_request(raw: bytes) -> tuple[str, str, int, bytes | None]:
     return method, host, 80, b"\r\n".join(request) + b"\r\n\r\n"
 
 
-async def relay(source: asyncio.StreamReader, destination: asyncio.StreamWriter) -> None:
+async def relay(
+    source: asyncio.StreamReader,
+    destination: asyncio.StreamWriter,
+    activity: Callable[[], None] | None = None,
+) -> None:
     while True:
-        async with asyncio.timeout(60):
+        async with asyncio.timeout(None if activity else IDLE_SECONDS):
             chunk = await source.read(65536)
-            if not chunk:
-                break
-            destination.write(chunk)
+        if not chunk:
+            break
+        if activity:
+            activity()
+        destination.write(chunk)
+        async with asyncio.timeout(IDLE_SECONDS):
             await destination.drain()
     if destination.can_write_eof():
         destination.write_eof()
+
+
+async def tunnel(reader, writer, upstream, peer) -> None:
+    last_activity = monotonic()
+
+    def mark_activity() -> None:
+        nonlocal last_activity
+        last_activity = monotonic()
+
+    async with asyncio.TaskGroup() as group:
+        pending = {
+            group.create_task(relay(reader, peer, mark_activity)),
+            group.create_task(relay(upstream, writer, mark_activity)),
+        }
+        while pending:
+            remaining = IDLE_SECONDS - (monotonic() - last_activity)
+            if remaining <= 0:
+                raise TimeoutError("idle tunnel")
+            _, pending = await asyncio.wait(pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
 
 
 async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -190,9 +218,7 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
             await peer.drain()
         started = True
         if method == "CONNECT":
-            async with asyncio.TaskGroup() as group:
-                group.create_task(relay(reader, peer))
-                group.create_task(relay(upstream, writer))
+            await tunnel(reader, writer, upstream, peer)
         else:
             await relay(upstream, writer)
     except (

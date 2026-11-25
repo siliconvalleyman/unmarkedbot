@@ -89,20 +89,21 @@ class Queue:
             with contextlib.suppress(RedisError, OSError, TimeoutError):
                 await self.redis.zrem(RESERVATIONS, reservation)
 
-    async def pace_media(self, namespace: str, rate: int) -> None:
+    async def pace_media(self, namespace: str, rate: int, count: int = 1) -> None:
         delay = await self.redis.eval(
             """
             local stamp = redis.call('TIME')
             local now = stamp[1] * 1000000 + stamp[2]
             local interval = math.ceil(1000000 / tonumber(ARGV[1]))
             local due = math.max(now, tonumber(redis.call('GET', KEYS[1]) or now))
-            redis.call('PSETEX', KEYS[1], math.ceil((due + interval - now) / 1000) + 100,
-                       due + interval)
+            local finish = due + interval * tonumber(ARGV[2])
+            redis.call('PSETEX', KEYS[1], math.ceil((finish - now) / 1000) + 100, finish)
             return due - now
             """,
             1,
             "unmarked:media-rate:" + namespace,
             rate,
+            count,
         )
         if delay:
             await asyncio.sleep(delay / 1_000_000)

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
 from hashlib import sha256
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, unquote_plus, urlencode, urlsplit, urlunsplit
 
 from unmarked.errors import Code, Failure
 
@@ -58,7 +58,7 @@ ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 HOST = re.compile(
     r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$"
 )
-LINK = re.compile(r"(?i)(?<![\w@])(?:https?://|www\.)[^\s<>\u0000-\u001f]+")
+LINK = re.compile(r"(?i)(?<![\w@/])(?:https?://|www\.)[^\s<>\u0000-\u001f]+")
 SCHEME = re.compile(r"^[a-z][a-z0-9+.\-]*:", re.IGNORECASE)
 TRACKING = frozenset(
     {
@@ -76,8 +76,28 @@ TRACKING = frozenset(
         "tt_from",
         "is_from_webapp",
         "sender_device",
+        "mibextid",
     }
 )
+SIGNED = {"sig", "signature", "token", "policy", "key-pair-id"}
+MEDIA_SUFFIXES = {
+    **dict.fromkeys(("jpg", "jpeg", "png", "webp", "avif", "gif", "bmp"), "photo"),
+    **dict.fromkeys(("mp4", "webm", "mov", "m4v", "mkv"), "video"),
+    **dict.fromkeys(("mp3", "m4a", "aac", "ogg", "opus", "wav", "flac", "mka"), "audio"),
+}
+SHORTENERS = {"t.co", "bit.ly", "tinyurl.com", "is.gd"}
+PLATFORM_SHORT_HOSTS = {
+    "pin.it",
+    "fb.watch",
+    "fb.com",
+    "redd.it",
+    "vm.tiktok.com",
+    "vt.tiktok.com",
+    "on.soundcloud.com",
+    "snd.sc",
+    "instagr.am",
+}
+SHORT_PATHS = {"facebook": ("/share/", "/share.php"), "instagram": ("/share/",), "tiktok": ("/t/",)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,12 +116,38 @@ def host_matches(host: str, domains: tuple[str, ...]) -> bool:
 
 
 def adapter_for(host: str, extra: tuple[str, ...]) -> Adapter:
+    if host in SHORTENERS:
+        return Adapter("redirect", ())
     for adapter in ADAPTERS:
         if host_matches(host, adapter.domains):
             return adapter
     if host_matches(host, extra):
         return Adapter("generic", extra)
     raise Failure(Code.PLATFORM)
+
+
+def media_kind(path: str, extension: str = "") -> str | None:
+    return MEDIA_SUFFIXES.get((extension.lstrip(".") or unquote(path).rpartition(".")[2]).lower())
+
+
+def needs_resolution(link: Link) -> bool:
+    parts = urlsplit(link.url)
+    return (
+        link.platform == "redirect"
+        or parts.hostname in PLATFORM_SHORT_HOSTS
+        or parts.path.startswith(SHORT_PATHS.get(link.platform, ()))
+        or (link.platform == "reddit" and parts.path.startswith("/r/") and "/s/" in parts.path)
+    )
+
+
+def redirect_target(source: Link, target: str, extra: tuple[str, ...]) -> Link:
+    parts, _ = http_parts(target)
+    link = normalize(target, extra)
+    if (urlsplit(source.url).scheme == "https" and parts.scheme != "https") or (
+        source.platform != "redirect" and source.platform != link.platform
+    ):
+        raise Failure(Code.RESTRICTED)
+    return link
 
 
 def public_address(value: str) -> bool:
@@ -143,17 +189,33 @@ def normalize(raw: str, extra: tuple[str, ...] = ()) -> Link:
     if not SCHEME.match(value):
         value = "https://" + value
     parts, host = http_parts(value)
-    adapter = adapter_for(host, extra)
     path = parts.path or "/"
-    scheme = parts.scheme if adapter.name == "generic" else "https"
-    if adapter.name == "generic":
+    try:
+        adapter = adapter_for(host, extra)
+    except Failure:
+        if media_kind(path):
+            return Link(urlunsplit((parts.scheme, parts.netloc, path, parts.query, "")), "direct", Mode.AUTO)
+        raise
+    scheme = parts.scheme if adapter.name in ("generic", "redirect") else "https"
+    if (
+        adapter.name in ("generic", "redirect")
+        or host in PLATFORM_SHORT_HOSTS
+        or path.startswith(SHORT_PATHS.get(adapter.name, ()))
+    ):
         return Link(urlunsplit((scheme, parts.netloc, path, parts.query, "")), adapter.name, adapter.mode)
+    retained = [
+        part
+        for part in parts.query.split("&")
+        if part
+        and not ((key := unquote_plus(part.partition("=")[0]).lower()).startswith("utm_") or key in TRACKING)
+    ]
     query = [
         (key, val)
         for key, val in parse_qsl(parts.query, keep_blank_values=True)
         if not key.lower().startswith("utm_") and key.lower() not in TRACKING
     ]
     mode = adapter.mode
+    canonical_query = None
     if adapter.name == "youtube":
         segments = path.strip("/").split("/")
         kind = segments[0]
@@ -171,29 +233,67 @@ def normalize(raw: str, extra: tuple[str, ...] = ()) -> Link:
             path, query, mode = f"/shorts/{video_id}", [], Mode.AUTO
         else:
             path, query = "/watch", [("v", video_id)]
+        canonical_query = urlencode(query)
     elif adapter.name == "instagram":
         match = re.match(r"^/(?:p|reels?|tv)/([\w-]+)", path)
         if match:
-            host, path, query = "www.instagram.com", f"/p/{match[1]}/", []
+            host, path, canonical_query = "www.instagram.com", f"/p/{match[1]}/", ""
     elif adapter.name == "tiktok":
-        if match := re.match(r"^/@([\w.]+)/(video|photo)/(\d+)", path):
-            host, path, query = "www.tiktok.com", f"/@{match[1]}/{match[2]}/{match[3]}", []
+        if match := re.match(r"^/@([\w.-]+)/(video|photo)/(\d+)", path):
+            host, path, canonical_query = "www.tiktok.com", f"/@{match[1]}/{match[2]}/{match[3]}", ""
     elif adapter.name == "x":
         if match := re.match(r"^/(?:i/web|[\w]+)/status/(\d+)", path):
-            host, path, query = "x.com", f"/i/web/status/{match[1]}", []
+            host, path, canonical_query = "x.com", f"/i/web/status/{match[1]}", ""
     elif adapter.name == "pinterest":
         if match := re.match(r"^/pin/(?:[^/]*--)?(\d+)", path):
-            host, path, query = "www.pinterest.com", f"/pin/{match[1]}/", []
+            host, path, canonical_query = "www.pinterest.com", f"/pin/{match[1]}/", ""
+    elif adapter.name == "facebook":
+        if match := re.fullmatch(r"/reels?/(\d+)/?", path):
+            host, path, canonical_query = "www.facebook.com", f"/reel/{match[1]}/", ""
+        else:
+            match = re.search(r"/videos/(?:[^/]+/)?(\d+)/?$", path)
+            video_id = (
+                match[1]
+                if match
+                else dict(query).get("v", "")
+                if path.rstrip("/") in ("/watch", "/video.php")
+                else ""
+            )
+            if video_id.isascii() and video_id.isdecimal():
+                host, path, canonical_query = "www.facebook.com", "/watch/", f"v={video_id}"
     elif adapter.name == "threads":
         if match := re.match(r"^/(@[\w.]+/post/[\w-]+)", path):
-            host, path, query = "www.threads.com", f"/{match[1]}", []
+            host, path, canonical_query = "www.threads.com", f"/{match[1]}", ""
     elif adapter.name == "dailymotion":
         if host == "dai.ly" and re.fullmatch(r"/[A-Za-z0-9]+/?", path):
-            host, path, query = "www.dailymotion.com", "/video" + path.rstrip("/"), []
+            host, path, canonical_query = "www.dailymotion.com", "/video" + path.rstrip("/"), ""
     netloc = f"[{host}]" if ":" in host else host
-    return Link(urlunsplit((scheme, netloc, path, urlencode(query), "")), adapter.name, mode)
+    if canonical_query is not None:
+        if any(
+            key.lower() in SIGNED or key.lower().startswith(("x-amz-", "x-goog-"))
+            for key, _ in parse_qsl(parts.query, keep_blank_values=True)
+        ):
+            return Link(
+                urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, "")), adapter.name, mode
+            )
+        ignored = {"v"} if adapter.name in ("youtube", "facebook") else set()
+        if adapter.name == "youtube":
+            ignored.update(("list", "index", "t", "start"))
+        retained = [item for item in retained if unquote_plus(item.partition("=")[0]).lower() not in ignored]
+        if canonical_query:
+            retained.insert(0, canonical_query)
+    return Link(urlunsplit((scheme, netloc, path, "&".join(retained), "")), adapter.name, mode)
 
 
-def find_links(text: str, entities: list[str], limit: int) -> list[str]:
-    candidates = [*entities, *(match[0].rstrip(".,!?)];") for match in LINK.finditer(text))]
-    return list(dict.fromkeys(candidates))[:limit]
+def find_links(text: str, entities: list[tuple[int, int, str]], limit: int) -> list[str]:
+    candidates = [(offset, url) for offset, _, url in entities]
+    for match in LINK.finditer(text):
+        offset = len(text[: match.start()].encode("utf-16-le")) // 2
+        if any(start <= offset < start + length for start, length, _ in entities):
+            continue
+        url = match[0].rstrip(".,!;")
+        for left, right in (("(", ")"), ("[", "]")):
+            while url.endswith(right) and url.count(right) > url.count(left):
+                url = url[:-1]
+        candidates.append((offset, url))
+    return list(dict.fromkeys(url for _, url in sorted(candidates, key=lambda item: item[0])))[:limit]

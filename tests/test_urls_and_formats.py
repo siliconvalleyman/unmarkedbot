@@ -7,7 +7,7 @@ from unmarked.egress import parse_request, resolve_public
 from unmarked.errors import Code, Failure, extract_failure
 from unmarked.formats import choices
 from unmarked.i18n import LANGUAGES, MESSAGES, language, tr
-from unmarked.urls import Mode, find_links, normalize, public_address
+from unmarked.urls import Mode, find_links, needs_resolution, normalize, public_address, redirect_target
 
 
 @pytest.mark.parametrize(
@@ -46,6 +46,44 @@ def test_aliases_and_tracking():
     assert normalize("https://vimeo.com/1084537?h=access&ref_src=test").url.endswith("?h=access")
     assert normalize("https://media.example.org/a.mp4?sig=x%2By", ("example.org",)).url.endswith("?sig=x%2By")
     assert len(find_links("https://x.com/i/web/status/123, https://pinterest.com/pin/42.", [], 5)) == 2
+
+
+def test_recognizes_entities_in_display_order_and_keeps_access_parameters():
+    first = "https://m.facebook.com/watch/?v=42&fbclid=tracker&access=Ab%2bz"
+    disguised = "https://unrelated.example"
+    target = "https://cdn.example.org/demo%2Emp4?utm_term=keep&signature=Ab%2bz&plus=+"
+    prefix = f"🎬 ({first}) "
+    offset = len(prefix.encode("utf-16-le")) // 2
+    urls = find_links(prefix + disguised + " and https://pin.it/abcd", [(offset, len(disguised), target)], 5)
+    assert urls == [first, target, "https://pin.it/abcd"]
+    assert normalize(first) == normalize("https://www.facebook.com/artist/videos/42?access=Ab%2bz")
+    assert normalize(target).platform == "direct"
+    assert normalize(target).url == target
+    assert find_links("ftp://www.instagram.com/p/not-http", [], 5) == []
+    signed = "https://m.facebook.com/artist/videos/42?utm_term=required&signature=Ab%2bz"
+    assert normalize(signed).url == signed
+
+
+def test_redirects_preserve_share_query_and_cannot_change_provider_or_downgrade_tls():
+    share = normalize("https://m.facebook.com/share/v/abcd/?mibextid=keep&key=secret")
+    assert needs_resolution(share)
+    assert share.url.endswith("?mibextid=keep&key=secret")
+    assert redirect_target(share, "https://www.facebook.com/reel/42", ()).platform == "facebook"
+    neutral = normalize("https://bit.ly/abcd")
+    assert needs_resolution(neutral)
+    assert redirect_target(neutral, "https://youtu.be/aqz-KE-bpKQ", ()).mode == Mode.FORMATS
+    for target in (
+        "https://youtube.com/watch?v=aqz-KE-bpKQ",
+        "http://facebook.com/reel/42",
+        "https://127.0.0.1/private.mp4",
+        "file:///tmp/video.mp4",
+    ):
+        with pytest.raises(Failure):
+            redirect_target(share, target, ())
+
+
+def test_provider_forbidden_is_reported_as_restricted():
+    assert extract_failure("Unable to download webpage: HTTP Error 403: Forbidden").code == Code.RESTRICTED
 
 
 @pytest.mark.parametrize(

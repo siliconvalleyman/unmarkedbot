@@ -1,15 +1,17 @@
 import contextlib
 import json
 import os
+import re
 import sys
 import time
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
-from unmarked.config import MB, Config
+from unmarked.config import Config
 from unmarked.errors import Code, Failure, extract_failure, provider_rate
 from unmarked.formats import Choice, choices, compatible, is_audio_output, positive
 from unmarked.gallery import (
@@ -23,12 +25,17 @@ from unmarked.gallery import (
 from unmarked.progress import TransferProgress
 from unmarked.timing import TIMINGS as TIMINGS
 from unmarked.timing import phase
-from unmarked.transcode import audio_file, image_file, thumbnail, video_file
+from unmarked.transcode import audio_file, deliver_image, thumbnail, video_file
 from unmarked.urls import ADAPTERS, Link, Mode, digest, http_parts, normalize
 
 BANDWIDTH: ContextVar[int] = ContextVar("bandwidth", default=0)
 FALLBACK_ERRORS = (Code.FORMAT, Code.UNAVAILABLE, Code.SIZE, Code.PROCESS)
 DIRECT_GALLERIES = {"instagram", "tiktok", "facebook", "pinterest"}
+
+
+class ExpiredRendition(Failure):
+    def __init__(self):
+        super().__init__(Code.UNAVAILABLE)
 
 
 def youtube_dl(params):
@@ -51,44 +58,116 @@ class Quiet:
 
 
 @phase("download")
-def fetch(session, url: str, target: Path, ceiling: int, *, progress: Path | None = None) -> None:
-    http_parts(url)
-    with session.get(url, stream=True, timeout=(6, 14)) as response:
-        http_parts(response.url)
-        if response.status_code == 429:
-            raise provider_rate(response.headers.get("Retry-After", ""))
-        if response.status_code in (401, 403):
-            raise Failure(Code.RESTRICTED)
-        if response.status_code >= 500:
-            raise Failure(Code.NETWORK)
-        if response.status_code != 200:
-            raise Failure(Code.UNAVAILABLE)
-        length = response.headers.get("content-length", "")
-        identity = response.headers.get("Content-Encoding", "identity").lower() == "identity"
-        total = int(length) if identity and length.isdecimal() else 0
-        if total > ceiling:
-            raise Failure(Code.SIZE)
-        with target.open("wb") as output:
-            count = 0
-            rate = BANDWIDTH.get()
-            started = time.monotonic()
-            updated = started
-            sampled_bytes = 0
-            for chunk in response.iter_content(262144):
-                count += len(chunk)
-                if count > ceiling:
+def fetch(session, url: str, target: Path, ceiling: int, *, progress: Path | None = None) -> str:
+    count = 0
+    validator = None
+    original_total = 0
+    for retry in range(2):
+        try:
+            with media_response(session, url, count if retry else 0, validator) as response:
+                http_parts(response.url)
+                length = response.headers.get("content-length", "")
+                identity = response.headers.get("Content-Encoding", "identity").lower() == "identity"
+                total = int(length) if identity and length.isdecimal() else 0
+                etag = response.headers.get("ETag")
+                if response.status_code == 206:
+                    match = re.fullmatch(
+                        r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", "")
+                    )
+                    if (
+                        not retry
+                        or not match
+                        or int(match[1]) != count
+                        or int(match[2]) + 1 != original_total
+                        or int(match[3]) != original_total
+                        or etag != validator
+                        or not identity
+                    ):
+                        raise Failure(Code.NETWORK)
+                    total = original_total
+                else:
+                    count = 0
+                    original_total = total
+                    validator = (
+                        etag
+                        if identity
+                        and total
+                        and etag
+                        and not etag.startswith("W/")
+                        and response.headers.get("Accept-Ranges", "").lower() == "bytes"
+                        else None
+                    )
+                if total > ceiling:
                     raise Failure(Code.SIZE)
-                with phase("disk_write_io"):
-                    output.write(chunk)
-                current = time.monotonic()
-                if rate and (pause := count / rate - (current - started)) > 0:
-                    time.sleep(pause)
-                    current = time.monotonic()
-                if progress and current - updated >= 1:
-                    speed = int((count - sampled_bytes) / (current - updated)) or None
-                    value = min(100, count * 100 // total) if total else None
-                    write_progress(progress, TransferProgress(value, speed))
-                    updated, sampled_bytes = current, count
+                with target.open("ab" if count else "wb") as output:
+                    confirmed = count
+                    rate = BANDWIDTH.get()
+                    started = updated = time.monotonic()
+                    sampled_bytes = count
+                    for chunk in response.iter_content(262144):
+                        if count + len(chunk) > ceiling:
+                            raise Failure(Code.SIZE)
+                        with phase("disk_write_io"):
+                            output.write(chunk)
+                        count += len(chunk)
+                        current = time.monotonic()
+                        if rate and (pause := (count - confirmed) / rate - (current - started)) > 0:
+                            time.sleep(pause)
+                            current = time.monotonic()
+                        if progress and current - updated >= 1:
+                            speed = int((count - sampled_bytes) / (current - updated)) or None
+                            value = min(100, count * 100 // total) if total else None
+                            write_progress(progress, TransferProgress(value, speed))
+                            updated, sampled_bytes = current, count
+                if not count or (total and count != total):
+                    raise requests.exceptions.ChunkedEncodingError()
+                return response.headers.get("Content-Type", "").partition(";")[0].lower()
+        except (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+            requests.Timeout,
+        ):
+            if retry or not (validator and 0 < count < original_total):
+                raise
+    raise Failure(Code.NETWORK)
+
+
+@contextmanager
+def media_response(session, url: str, offset: int, validator: str | None):
+    headers = {"Accept-Encoding": "identity"}
+    if offset and validator:
+        headers.update({"Range": f"bytes={offset}-", "If-Range": validator})
+    for _ in range(8):
+        parts, _ = http_parts(url)
+        with session.get(
+            url, stream=True, timeout=(6, 14), allow_redirects=False, headers=headers
+        ) as response:
+            location = response.headers.get("Location")
+            if response.status_code in (301, 302, 303, 307, 308) and location:
+                url = urljoin(url, location)
+                target, _ = http_parts(url)
+                if parts.scheme == "https" and target.scheme != "https":
+                    raise Failure(Code.RESTRICTED)
+                continue
+            check_media_response(response)
+            yield response
+            return
+    raise Failure(Code.UNAVAILABLE)
+
+
+def check_media_response(response):
+    if response.status_code == 429:
+        raise provider_rate(response.headers.get("Retry-After", ""))
+    if response.status_code in (401, 403):
+        raise Failure(Code.RESTRICTED)
+    if response.status_code >= 500:
+        raise Failure(Code.NETWORK)
+    if response.status_code == 410:
+        raise ExpiredRendition()
+    if response.status_code not in (200, 206) or response.headers.get("Content-Type", "").lower().startswith(
+        "text/html"
+    ):
+        raise Failure(Code.UNAVAILABLE)
 
 
 def write_progress(path: Path, value: TransferProgress) -> None:
@@ -108,18 +187,33 @@ def gallery_for(link: Link, session, config: Config) -> list[Attachment]:
 
 def gallery_files(items: list[Attachment], session, work: Path, limit: int, budget: int) -> list[dict]:
     results = []
-    for index, item in enumerate(items):
-        remaining = budget - sum(path.stat().st_size for path in work.iterdir())
-        if remaining <= 0:
-            raise Failure(Code.DISK)
-        ceiling = remaining if item.kind == "video" else min(limit, remaining)
-        raw = work / f"source-{index}"
-        try:
-            fetch(session, item.url, raw, ceiling, progress=work / "progress")
-            results.append(convert(raw, None, item.kind, work, index, limit, len(items) == 1))
-        finally:
-            raw.unlink(missing_ok=True)
+    try:
+        for index, item in enumerate(items):
+            remaining = budget - sum(path.stat().st_size for path in work.iterdir())
+            if remaining <= 0:
+                raise Failure(Code.DISK)
+            ceiling = remaining if item.kind == "video" else min(limit, remaining)
+            raw = work / f"source-{index}"
+            try:
+                mime = fetch(session, item.url, raw, ceiling, progress=work / "progress")
+                kind = auto_kind(item.kind, mime, item.url)
+                results.append(convert(raw, None, kind, work, index, limit, len(items) == 1))
+            finally:
+                raw.unlink(missing_ok=True)
+    except ExpiredRendition:
+        for result in results:
+            for name in (result["path"], result.get("thumbnail")):
+                if name:
+                    (work / name).unlink(missing_ok=True)
+        raise
     return results
+
+
+def auto_kind(hint: str, mime: str, url: str) -> str:
+    kind = {"audio": "audio", "image": "photo", "video": "video"}.get(mime.partition("/")[0], hint)
+    if kind == "audio":
+        return "mp3" if mime == "audio/mpeg" or urlsplit(url).path.lower().endswith(".mp3") else "m4a"
+    return kind
 
 
 def process(request: dict, work: Path, config: Config) -> dict:
@@ -133,49 +227,55 @@ def process(request: dict, work: Path, config: Config) -> dict:
             raise Failure(Code.FORMAT)
         media_id = digest(link.platform, link.url)
         adapter = next((a for a in ADAPTERS if a.name == link.platform), None)
-        if link.platform == "generic":
+        if link.platform in ("generic", "direct"):
             direct = attachment(link.url)
-            suffix = Path(urlsplit(link.url).path).suffix.lower()
-            direct_kind = (
-                direct.kind if direct else "m4a" if suffix in (".mp3", ".m4a", ".ogg", ".wav") else None
-            )
+            direct_kind = direct.kind if direct else None
             if direct_kind and mode in ("auto", "mp3", "m4a"):
                 if direct_kind == "photo" and mode != "auto":
                     raise Failure(Code.FORMAT)
                 kind = direct_kind if mode == "auto" else mode
                 raw = work / "source"
-                fetch(
+                detected = fetch(
                     session,
                     link.url,
                     raw,
                     budget,
                     progress=work / "progress",
                 )
+                if mode == "auto":
+                    kind = auto_kind(kind, detected, link.url)
                 return {"media_id": media_id, "files": [convert(raw, None, kind, work, 0, limit, True)]}
         gallery = []
         native_tiktok = link.platform == "tiktok" and "/video/" in urlsplit(link.url).path and mode == "auto"
         if not native_tiktok and mode in ("auto", "mp3") and adapter and adapter.gallery:
             gallery = gallery_for(link, session, config)
         if gallery and mode == "auto":
-            if len(gallery) > 1 or gallery[0].kind == "photo":
-                return {"media_id": media_id, "files": gallery_files(gallery, session, work, limit, budget)}
-            if link.platform in DIRECT_GALLERIES:
+            direct_gallery = len(gallery) > 1 or gallery[0].kind in ("photo", "audio")
+            if direct_gallery or link.platform in DIRECT_GALLERIES:
                 try:
+                    try:
+                        files = gallery_files(gallery, session, work, limit, budget)
+                    except ExpiredRendition:
+                        refreshed = gallery_for(link, session, config)
+                        if not refreshed:
+                            raise
+                        files = gallery_files(refreshed, session, work, limit, budget)
                     return {
                         "media_id": media_id,
-                        "files": gallery_files(gallery, session, work, limit, budget),
+                        "files": files,
                     }
                 except Failure as exc:
-                    if exc.code not in FALLBACK_ERRORS:
+                    if direct_gallery or exc.code not in FALLBACK_ERRORS:
                         raise
                     # This rendition is unusable. Try the extractor's other public formats once.
                     gallery = []
         if gallery and mode == "mp3":
-            video = next((entry for entry in gallery if entry.kind == "video"), None)
-            if video is None:
+            selected = next((entry for entry in gallery if entry.kind == "audio"), None)
+            selected = selected or next((entry for entry in gallery if entry.kind == "video"), None)
+            if selected is None:
                 raise Failure(Code.FORMAT)
             raw = work / "source"
-            fetch(session, video.url, raw, budget, progress=work / "progress")
+            fetch(session, selected.url, raw, budget, progress=work / "progress")
             return {"media_id": media_id, "files": [convert(raw, None, mode, work, 0, limit, False)]}
 
         last_progress = 0.0
@@ -465,13 +565,11 @@ def get_stream(ydl, entry: dict, formats: dict, option: Choice, main: Path, extr
 @phase("processing")
 def convert(raw: Path, audio: Path | None, kind: str, work: Path, index: int, limit: int, optimize: bool):
     write_progress(work / "progress", TransferProgress(preparing=True))
-    ext = {"photo": "jpg", "video": "mp4", "original": "mka"}.get(kind, kind)
+    ext = {"video": "mp4", "original": "mka"}.get(kind, kind)
     output = work / f"media-{index}.{ext}"
     details: dict = {}
     if kind == "photo":
-        details = image_file(raw, output, budget=min(limit, 10 * MB))
-        if max(details["width"], details["height"]) > 20 * min(details["width"], details["height"]):
-            kind = "document"
+        kind, output, details = deliver_image(raw, work, index, limit)
     elif kind == "video":
         details = video_file(raw, audio, output, limit, optimize, consume_source=True)
         if raw.exists():

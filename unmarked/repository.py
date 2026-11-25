@@ -194,6 +194,14 @@ class Repository:
                 raise Failure(Code.EXPIRED)
             return job
 
+    async def retarget(self, job_id: str, owner: str, link: Link, output: str) -> Job:
+        async with self.sessions.begin() as db:
+            job = await self.owned(db, job_id, owner)
+            if job.cancel_requested:
+                raise Failure(Code.CANCELLED)
+            job.url, job.platform, job.output = link.url, link.platform, output
+            return job
+
     async def choose(
         self, job_id: str, user_id: int, output: str, message_id: int, *, caption: bool = False
     ) -> Job:

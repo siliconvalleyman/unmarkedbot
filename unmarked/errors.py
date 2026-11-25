@@ -68,6 +68,7 @@ def extract_failure(message: str) -> Failure:
                 "authentication",
                 "paywall",
                 "http error 401",
+                "http error 403",
             ),
             Code.RESTRICTED,
         ),

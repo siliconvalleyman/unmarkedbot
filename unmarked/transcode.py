@@ -76,6 +76,53 @@ def image_file(source: Path, output: Path, maximum: int = 2560, budget: int = 9_
     raise Failure(Code.SIZE)
 
 
+def deliver_image(source: Path, work: Path, index: int, limit: int) -> tuple[str, Path, dict]:
+    from PIL import Image
+
+    Image.MAX_IMAGE_PIXELS = 40_000_000
+    formats = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "GIF": "gif", "AVIF": "avif", "BMP": "bmp"}
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(source) as original:
+                ext = formats.get(original.format or "")
+                width, height = original.size
+                size = source.stat().st_size
+                animated = getattr(original, "is_animated", False)
+                photo = (
+                    ext in ("jpg", "png")
+                    and original.mode in ("RGB", "RGBA", "L")
+                    and not animated
+                    and not original.info.get("exif")
+                    and width + height <= 10_000
+                    and max(width, height) <= 20 * min(width, height)
+                    and size <= min(limit, 10_000_000)
+                )
+                original.verify()
+        if (
+            ext
+            and size <= limit
+            and (
+                photo
+                or animated
+                or width + height > 10_000
+                or max(width, height) > 20 * min(width, height)
+                or size > 10_000_000
+            )
+        ):
+            output = work / f"media-{index}.{ext}"
+            with phase("disk_move"):
+                source.replace(output)
+            return "photo" if photo else "document", output, {"width": width, "height": height}
+        if animated:
+            raise Failure(Code.SIZE)
+    except (OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise Failure(Code.PROCESS) from exc
+    output = work / f"media-{index}.jpg"
+    details = image_file(source, output, maximum=5000, budget=min(limit, 10_000_000))
+    return "photo", output, details
+
+
 def audio_file(source: Path, output: Path, kind: str, limit: int) -> None:
     details = probe(source)
     streams = details["streams"]

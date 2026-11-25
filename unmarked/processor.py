@@ -9,14 +9,15 @@ import sys
 import time
 from collections import OrderedDict
 from pathlib import Path
+from urllib.parse import urljoin
 
-from aiohttp import web
+from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, web
 
 from unmarked.config import MB, Config
-from unmarked.errors import Code, Failure
+from unmarked.errors import Code, Failure, provider_rate
 from unmarked.formats import is_audio_output
 from unmarked.resources import Resources, headroom, resources
-from unmarked.urls import normalize
+from unmarked.urls import needs_resolution, normalize, redirect_target
 
 ID = re.compile(r"^[0-9a-f]{32}$")
 OUTPUTS = {"inspect", "auto", "video"}
@@ -168,6 +169,54 @@ def make_app(config: Config) -> web.Application:
     sample: Resources | None = None
     sampling = asyncio.Lock()
     slot_limit = config.processor_concurrency
+    outbound = web.AppKey("redirect_http", ClientSession)
+
+    async def redirect_pool(application):
+        async with ClientSession(
+            connector=TCPConnector(limit=16),
+            timeout=ClientTimeout(total=5, connect=3),
+            cookie_jar=DummyCookieJar(),
+            trust_env=False,
+        ) as http:
+            application[outbound] = http
+            yield
+
+    app.cleanup_ctx.append(redirect_pool)
+
+    async def resolve(req):
+        try:
+            body = await req.json()
+            if not isinstance(body, dict) or not isinstance(body.get("url"), str):
+                raise web.HTTPBadRequest()
+            link = normalize(body["url"], config.extra_hosts)
+            visited: set[str] = set()
+            async with asyncio.timeout(10):
+                while needs_resolution(link):
+                    if link.url in visited or len(visited) >= 8:
+                        raise Failure(Code.UNAVAILABLE)
+                    visited.add(link.url)
+                    async with app[outbound].get(
+                        link.url, proxy=config.proxy_url, allow_redirects=False
+                    ) as response:
+                        if response.status == 429:
+                            raise provider_rate(response.headers.get("Retry-After", ""))
+                        if response.status in (401, 403):
+                            raise Failure(Code.RESTRICTED)
+                        if response.status >= 500:
+                            raise Failure(Code.NETWORK)
+                        location = response.headers.get("Location")
+                        if response.status not in (301, 302, 303, 307, 308) or not location:
+                            raise Failure(Code.UNAVAILABLE)
+                        link = redirect_target(link, urljoin(link.url, location), config.extra_hosts)
+            return web.json_response({"url": link.url})
+        except Failure as exc:
+            return web.json_response({"error": exc.code.value, "retry_after": exc.retry_after})
+        except TimeoutError:
+            return web.json_response({"error": Code.TIMEOUT.value})
+        except ClientError:
+            return web.json_response({"error": Code.NETWORK.value})
+        except (TypeError, ValueError) as exc:
+            raise web.HTTPBadRequest() from exc
 
     async def process(req):
         nonlocal sample, slot_limit
@@ -309,6 +358,7 @@ def make_app(config: Config) -> web.Application:
         )
 
     app.router.add_post("/attempt/{attempt}", process)
+    app.router.add_post("/resolve", resolve)
     app.router.add_delete("/attempt/{attempt}", remove)
     app.router.add_get("/health", health)
     return app

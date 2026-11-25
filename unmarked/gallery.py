@@ -2,12 +2,12 @@ import json
 import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
 from unmarked.errors import Code, Failure, provider_rate
-from unmarked.urls import ADAPTERS, Link, host_matches, http_parts, normalize
+from unmarked.urls import Link, http_parts, media_kind, needs_resolution, redirect_target
 
 POST_EXTRACTORS = {
     "instagram": {"post"},
@@ -17,24 +17,6 @@ POST_EXTRACTORS = {
     "x": {"tweet", "image"},
     "reddit": {"submission", "image"},
     "vk": {"wall-post"},
-}
-SHORT_HOSTS = {
-    "pin.it",
-    "fb.watch",
-    "fb.com",
-    "t.co",
-    "redd.it",
-    "vm.tiktok.com",
-    "vt.tiktok.com",
-    "on.soundcloud.com",
-    "snd.sc",
-    "instagr.am",
-}
-SHORT_PATHS = {
-    "facebook": ("/share/",),
-    "instagram": ("/share/",),
-    "reddit": ("/r/",),
-    "tiktok": ("/t/",),
 }
 
 
@@ -56,38 +38,29 @@ def anonymous_http(proxy: str) -> requests.Session:
 
 
 def resolve_link(source: Link, session: requests.Session, extra: tuple[str, ...]) -> Link:
-    parts, host = http_parts(source.url)
-    path = parts.path
-    paths = SHORT_PATHS.get(source.platform, ())
-    short_path = bool(paths and path.startswith(paths) and (source.platform != "reddit" or "/s/" in path))
-    if host not in SHORT_HOSTS and not short_path:
-        return source
     visited = set()
-    url = source.url
+    link = source
     for _ in range(8):
-        if url in visited:
+        if not needs_resolution(link):
+            return link
+        if link.url in visited:
             break
-        visited.add(url)
-        with session.get(url, stream=True, allow_redirects=False, timeout=12) as response:
+        visited.add(link.url)
+        with session.get(link.url, stream=True, allow_redirects=False, timeout=(4, 6)) as response:
             location = response.headers.get("Location")
             if response.is_redirect and location:
-                target = urljoin(url, location)
-                _, target_host = http_parts(target)
-                same = next((a.domains for a in ADAPTERS if a.name == source.platform), ())
-                if host == "t.co" or host_matches(target_host, same):
-                    url = target
-                    continue
-                raise Failure(Code.RESTRICTED)
+                link = redirect_target(link, urljoin(link.url, location), extra)
+                continue
             if response.status_code == 429:
                 raise provider_rate(response.headers.get("Retry-After", ""))
             if response.status_code in (401, 403):
                 raise Failure(Code.RESTRICTED)
+            if response.status_code >= 500:
+                raise Failure(Code.NETWORK)
             break
-    # Keep routing and platform-level controls tied to the platform accepted at submission.
-    target_link = normalize(url, extra)
-    if target_link.platform != source.platform:
-        raise Failure(Code.PLATFORM)
-    return target_link
+    if not needs_resolution(link):
+        return link
+    raise Failure(Code.UNAVAILABLE)
 
 
 def attachment(url: str, extension: str = "") -> Attachment | None:
@@ -95,12 +68,8 @@ def attachment(url: str, extension: str = "") -> Attachment | None:
         http_parts(url)
     except Failure:
         return None
-    suffix = extension.lower() or unquote(urlsplit(url).path).rsplit(".", 1)[-1].lower()
-    if suffix in ("jpg", "jpeg", "png", "webp", "avif", "gif", "bmp"):
-        return Attachment(url, "photo")
-    if suffix in ("mp4", "webm", "mov", "m4v", "mkv"):
-        return Attachment(url, "video")
-    return None
+    kind = media_kind(urlsplit(url).path, extension)
+    return Attachment(url, kind) if kind else None
 
 
 def gallery_items(link: Link, proxy: str, count: int) -> list[Attachment]:

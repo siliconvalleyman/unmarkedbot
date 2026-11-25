@@ -188,6 +188,7 @@ async def submit(
     arrived_at: float | None = None,
     replace: bool = False,
     exclude_format: str | None = None,
+    source_message: str | None = None,
 ):
     link = normalize(source, config.extra_hosts) if isinstance(source, str) else source
     async with queue.admission(config.max_queued_jobs):
@@ -195,6 +196,8 @@ async def submit(
         view = progress(lang, job_id, "processing")
         status_message = message if replace else await view.send(message)
         presentation: dict[str, str | bool] = {}
+        if source_message:
+            presentation["source_message"] = source_message
         if replace:
             presentation["caption"] = bool(message.photo)
             presentation["manual_retry"] = True
@@ -348,20 +351,26 @@ async def links(
         return await download_error(lang, Code.URL).send(message)
     entities = message.entities or message.caption_entities or []
     embedded = [
-        entity.url or entity.extract_from(value) for entity in entities if entity.type in ("url", "text_link")
+        (entity.offset, entity.length, entity.url or entity.extract_from(value))
+        for entity in entities
+        if entity.type in ("url", "text_link")
     ]
     parsed_at = perf_counter()
-    urls = find_links(value, embedded, config.max_links)
+    urls = find_links(value, embedded, 128)
     metrics.observe("url_parse", perf_counter() - parsed_at)
     if not urls:
         await download_error(lang, Code.URL).send(message)
         return
-    seen = set()
+    seen: set[str] = set()
+    shown_errors: set[Code] = set()
     for url in urls:
         try:
             link = normalize(url, config.extra_hosts)
             if link.url in seen:
                 continue
+            if len(seen) >= config.max_links:
+                await screen(tr(lang, "links_remaining")).send(message)
+                break
             seen.add(link.url)
             await submit(
                 message,
@@ -372,9 +381,13 @@ async def links(
                 queue,
                 metrics=metrics,
                 arrived_at=arrived_at if len(seen) == 1 else None,
+                source_message=str(message.message_id) if len(urls) > 1 else None,
             )
         except Failure as exc:
-            await download_error(lang, exc.code).send(message)
+            if exc.code not in shown_errors:
+                shown_errors.add(exc.code)
+                with contextlib.suppress(TelegramAPIError):
+                    await download_error(lang, exc.code).send(message)
 
 
 @router.message()

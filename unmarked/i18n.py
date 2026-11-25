@@ -79,6 +79,7 @@ METRIC_LABELS = {
     "loop_lag": "Задержка цикла событий",
     "url_parse": "Разбор ссылок",
     "resolve_link": "Переход по ссылке",
+    "short_redirect": "Раскрытие короткой ссылки",
     "extractor_boot": "Запуск загрузчика",
     "cache_lookup": "Поиск в кэше",
     "child_boot": "Запуск обработчика",
@@ -116,12 +117,17 @@ MESSAGES = {
         "Yuklash bepul. Bu hisob endi amal qilmaydi.",
     ),
     "help": (
-        "Отправьте ссылку на открытую публикацию.\n\n"
+        "Отправьте одну или несколько ссылок на открытые публикации.\n\n"
         "Для длинного видео выберите разрешение или аудио. Остальное скачается автоматически.",
         "Send one or more links to public posts. Short videos, photos, and music download automatically. "
         "For long videos, choose an available resolution or audio format.",
         "Ochiq postlarga bir yoki bir nechta havola yuboring. Qisqa video, rasm va musiqa avtomatik "
         "yuklanadi. Uzun video uchun sifat yoki audio formatini tanlang.",
+    ),
+    "links_remaining": (
+        "Отправьте оставшиеся ссылки отдельным сообщением.",
+        "Send the remaining links in a separate message.",
+        "Qolgan havolalarni alohida xabarda yuboring.",
     ),
     "terms": (
         "Скачивайте материалы, на которые у вас есть права или разрешение. Соблюдайте правила источника.",

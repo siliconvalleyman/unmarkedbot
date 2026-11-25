@@ -6,6 +6,10 @@ Unmarked Robot is a free Telegram media downloader. Send a public link directly 
 
 The bot handles public media that the requester is authorized to download. The adapter registry includes Instagram, TikTok, YouTube, Pinterest, Facebook, X, Threads, Reddit, VK, Vimeo, Dailymotion, SoundCloud and Rutube. Each host is a routing target. Actual availability depends on the post and the deployment’s network. Use the live checks below to qualify the platforms you intend to advertise. Public photo and carousel extraction uses gallery-dl where there is a matching post extractor. Threads uses public page metadata. Audio and video use yt-dlp with native downloaders. An operator may enable other host suffixes with `GENERIC_HOSTS`.
 
+Paste links in text or use Telegram’s embedded links. Direct image, video and audio URLs with recognized file extensions work on public hosts. The bot follows supported platform share links and the public shorteners `bit.ly`, `tinyurl.com`, `is.gd` and `t.co` through its egress proxy. Independent links can finish in any order. Within a post, attachments retain their source order. Photos and videos can share an album, while audio and documents each use their own group of up to ten items. Compatible images retain their source bytes before upload. Telegram can process photos after upload. [Telegram media groups](https://core.telegram.org/bots/api#sendmediagroup)
+
+See the [media recognition validation report](benchmarks/smart-recognition-report.md) for benchmark results, platform coverage and deployment details.
+
 ## Deploy with Docker Compose
 
 1. Install Docker Engine and Compose v2 on a Linux host, or use Docker Desktop with Linux containers.
@@ -51,7 +55,7 @@ Telegram permits new multipart uploads of up to 50 MB through its cloud Bot API 
 | `BOT_TOKEN`, `POSTGRES_PASSWORD` | Required BotFather token and Compose database password. Use a random hex database password or supply an explicitly escaped DSN. |
 | `ADMIN_IDS`, `SUPPORT_CONTACT` | Numeric admin IDs separated by commas or spaces and the contact for support. |
 | `DATABASE_URL`, `REDIS_URL` | Compose uses its private PostgreSQL and Redis. Override for local development and testing. Use PostgreSQL with `postgresql+asyncpg://`. |
-| `MAX_LINKS`, `MAX_ATTACHMENTS` | 5 URLs per message and 10 items per post. |
+| `MAX_LINKS`, `MAX_ATTACHMENTS` | Per-message and per-post processing safeguards. Defaults are 5 unique URLs and 10 attachments. Additional messages can be sent immediately through the same queue. |
 | `WORKER_CONCURRENCY`, `PROCESSOR_CONCURRENCY` | 3 simultaneous jobs in each service. Size them to the host and planned worker replicas. |
 | `DELIVERY_CONCURRENCY`, `UPDATE_CONCURRENCY` | Up to 16 resident worker jobs and 16 concurrent Telegram chat handlers. Above one delivery slot, the worker reserves one for requests with cached media or format menus. Processing still has a separate limit. |
 | `MAX_QUEUED_JOBS`, `DATABASE_POOL_SIZE`, `DATABASE_POOL_OVERFLOW` | 4,096 queued admissions and a pool of 8 plus 4 overflow connections per bot or worker process. |
