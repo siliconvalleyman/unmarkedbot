@@ -15,4 +15,6 @@ __pycache__/
 *.py[cod]
 *.dump
 *.sqlite*
+*.session
+*.session-*
 coverage.xml

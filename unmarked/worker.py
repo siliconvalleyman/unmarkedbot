@@ -49,7 +49,7 @@ from unmarked.telegram_io import (
     stale_file,
     status,
 )
-from unmarked.urls import Mode, needs_resolution, normalize
+from unmarked.urls import Mode, needs_resolution, normalize, shared_cache_allowed
 
 TRANSIENT = (RedisError, SQLAlchemyError, TelegramAPIError, ClientError, OSError, TimeoutError)
 PROGRESS_INTERVAL = 8
@@ -210,9 +210,13 @@ class Worker:
 
     async def resolve(self, link):
         key = "unmarked:redirect:" + digest(link.url)
-        cached = await self.cache.document(key)
-        entry = cached
-        if not entry:
+        cacheable = shared_cache_allowed(link.url, link.platform)
+        entry = await self.cache.document(key) if cacheable else None
+        target = normalize(entry["url"], self.config.extra_hosts) if entry else None
+        if target and not shared_cache_allowed(target.url, target.platform):
+            target = None
+        fresh = target is None
+        if target is None:
             async with self.http.post(
                 f"{self.config.processor_url}/resolve",
                 json={"url": link.url},
@@ -222,11 +226,16 @@ class Worker:
                 entry = await response.json()
             if "error" in entry:
                 raise Failure(Code(entry["error"]), retry_after=entry.get("retry_after", 0))
-        target = normalize(entry["url"], self.config.extra_hosts)
+            target = normalize(entry["url"], self.config.extra_hosts)
         if needs_resolution(target) or link.platform not in ("redirect", target.platform):
             raise Failure(Code.RESTRICTED)
-        if target.platform != "direct" and not cached:
-            await self.cache.put(key, entry, 60)
+        if (
+            cacheable
+            and fresh
+            and target.platform != "direct"
+            and shared_cache_allowed(target.url, target.platform)
+        ):
+            await self.cache.put(key, {"url": target.url}, 60)
         return target
 
     async def progress_status(self, job, lang: str, phase: str, *, transfer: TransferProgress | None = None):
@@ -293,6 +302,12 @@ class Worker:
             await self.queue.schedule(job.id, due)
 
     async def work(self, job, owner: str, lang: str) -> None:
+        if not shared_cache_allowed(job.url, job.platform):
+            if (job.metadata_json or {}).get("instant") and job.status_message is None:
+                await self.restore_progress(job, owner, lang)
+            async with self.cold_leader(job.id):
+                await self.process(job, owner, lang, cacheable=False)
+            return
         mark("cache_lookup")
         if job.output == "inspect":
             key = self.cache.request_key(job) + ":menu"
@@ -410,7 +425,7 @@ class Worker:
         await self.complete(job, owner, lang, media_id, cached=True)
         return True
 
-    async def process(self, job, owner: str, lang: str) -> None:
+    async def process(self, job, owner: str, lang: str, *, cacheable: bool = True) -> None:
         attempt = uuid4().hex
         folder = self.spool / attempt
         endpoint = f"{self.config.processor_url}/attempt/{attempt}"
@@ -423,23 +438,27 @@ class Worker:
                     mark("processor_rpc")
                     result = await self.request(endpoint, folder, job, lang)
             except Failure as exc:
-                if exc.code in (Code.NETWORK, Code.TIMEOUT) and job.output != "inspect":
+                if cacheable and exc.code in (Code.NETWORK, Code.TIMEOUT) and job.output != "inspect":
                     await self.cache.put(self.cache.request_key(job) + ":failure", {"error": exc.code}, 2)
                 raise
             mark("media_validation")
             media_id = result["media_id"]
             if job.output == "inspect":
-                await self.show_menu(job, owner, lang, result, verified_media=media_id)
-                menu = {key: result.get(key) for key in ("title", "duration", "choices")}
-                await self.cache.put(self.cache.request_key(job) + ":menu", menu, 90)
+                await self.show_menu(job, owner, lang, result, verified_media=media_id if cacheable else None)
+                if cacheable:
+                    menu = {field: result.get(field) for field in ("title", "duration", "choices")}
+                    await self.cache.put(self.cache.request_key(job) + ":menu", menu, 90)
                 return
-            key = self.cache.file_key(job, media_id)
-            mark("cache_lookup")
-            if cached := await self.repo.cache(key):
-                await self.repo.remember_media(job.url, media_id)
-                await self.cache.remember(job, media_id, cached, time() + self.config.cache_access_seconds)
-                if await self.deliver_cached(job, owner, lang, media_id, cached):
-                    return
+            key = self.cache.file_key(job, media_id) if cacheable else None
+            if key:
+                mark("cache_lookup")
+                if cached := await self.repo.cache(key):
+                    await self.repo.remember_media(job.url, media_id)
+                    await self.cache.remember(
+                        job, media_id, cached, time() + self.config.cache_access_seconds
+                    )
+                    if await self.deliver_cached(job, owner, lang, media_id, cached):
+                        return
             await self.deliver(job, owner, result["files"], folder, lang)
             await self.complete(job, owner, lang, media_id, cached=False, cache_key=key)
         finally:

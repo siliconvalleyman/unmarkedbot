@@ -1,0 +1,12 @@
+{"version":"baseline","run":1,"case":"one link","samples":4000,"p50_us":4.5,"p95_us":6.5,"p99_us":15.8}
+{"version":"baseline","run":1,"case":"dense message","samples":4000,"p50_us":1516.75,"p95_us":2335.99,"p99_us":3816.34}
+{"version":"baseline","run":2,"case":"one link","samples":4000,"p50_us":3.9,"p95_us":8.9,"p99_us":9.1}
+{"version":"baseline","run":2,"case":"dense message","samples":4000,"p50_us":978.5,"p95_us":1512.75,"p99_us":1699.62}
+{"version":"baseline","run":3,"case":"one link","samples":4000,"p50_us":5.9,"p95_us":6.5,"p99_us":8.4}
+{"version":"baseline","run":3,"case":"dense message","samples":4000,"p50_us":979.15,"p95_us":1565.74,"p99_us":2055.15}
+{"version":"updated","run":1,"case":"one link","samples":4000,"p50_us":5.0,"p95_us":5.7,"p99_us":12.0}
+{"version":"updated","run":1,"case":"dense message","samples":4000,"p50_us":308.9,"p95_us":425.0,"p99_us":633.32}
+{"version":"updated","run":2,"case":"one link","samples":4000,"p50_us":3.7,"p95_us":5.3,"p99_us":9.8}
+{"version":"updated","run":2,"case":"dense message","samples":4000,"p50_us":239.4,"p95_us":373.2,"p99_us":469.3}
+{"version":"updated","run":3,"case":"one link","samples":4000,"p50_us":3.9,"p95_us":5.3,"p99_us":6.81}
+{"version":"updated","run":3,"case":"dense message","samples":4000,"p50_us":265.75,"p95_us":389.3,"p99_us":555.74}

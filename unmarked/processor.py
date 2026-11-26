@@ -18,7 +18,7 @@ from unmarked.config import MB, Config
 from unmarked.errors import Code, Failure, provider_rate
 from unmarked.formats import is_audio_output
 from unmarked.resources import Resources, headroom, resources
-from unmarked.urls import needs_resolution, normalize, redirect_target
+from unmarked.urls import needs_resolution, normalize, redirect_target, shared_cache_allowed
 
 ID = re.compile(r"^[0-9a-f]{32}$")
 OUTPUTS = {"inspect", "auto", "video"}
@@ -293,7 +293,8 @@ def make_app(config: Config) -> web.Application:
                     "fragments": fragments,
                     "rate": rate,
                 }
-                if data["output"] not in ("inspect", "auto"):
+                cacheable = shared_cache_allowed(link.url, link.platform)
+                if cacheable and output not in ("inspect", "auto"):
                     item = snapshots.pop(link.url, None)
                     if item and item[0] > time.monotonic():
                         snapshots[link.url] = item
@@ -303,7 +304,7 @@ def make_app(config: Config) -> web.Application:
                     result = await run_child(payload, path, config)
                 finally:
                     children.discard(path)
-                if snapshot := result.pop("_snapshot", None):
+                if (snapshot := result.pop("_snapshot", None)) and cacheable:
                     if isinstance(snapshot, dict) and len(json.dumps(snapshot)) <= 12_000:
                         snapshots[link.url] = (time.monotonic() + 90, snapshot)
                         snapshots.move_to_end(link.url)

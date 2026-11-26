@@ -6,7 +6,15 @@ from unmarked.egress import parse_request, resolve_public
 from unmarked.errors import Code, Failure, extract_failure
 from unmarked.formats import choices
 from unmarked.i18n import LANGUAGES, MESSAGES, language, tr
-from unmarked.urls import Mode, find_links, needs_resolution, normalize, public_address, redirect_target
+from unmarked.urls import (
+    Mode,
+    find_links,
+    needs_resolution,
+    normalize,
+    public_address,
+    redirect_target,
+    shared_cache_allowed,
+)
 
 
 @pytest.mark.parametrize(
@@ -61,6 +69,35 @@ def test_recognizes_entities_in_display_order_and_keeps_access_parameters():
     assert find_links("ftp://www.instagram.com/p/not-http", [], 5) == []
     signed = "https://m.facebook.com/artist/videos/42?utm_term=required&signature=Ab%2bz"
     assert normalize(signed).url == signed
+
+
+def test_link_scan_preserves_utf16_order_overlapping_entities_and_balanced_punctuation():
+    first = "https://example.org/path_(one)"
+    label = "https://example.org/hidden"
+    last = "https://example.org/file[one]"
+    target = "https://example.org/target"
+    prefix = f"🎬 ({first}) 🎭 "
+    offset = len(prefix.encode("utf-16-le")) // 2
+    text = f"{prefix}{label} [{last}]]. {first}"
+    entities = [(offset + 1, 2, target), (offset, len(label), target)]
+    assert find_links(text, entities, 10) == [first, target, last]
+    assert find_links(text, [], 2) == [first, label]
+
+
+@pytest.mark.parametrize(
+    ("url", "allowed"),
+    [
+        ("https://www.youtube.com/watch?v=aqz-KE-bpKQ", True),
+        ("https://example.org/file.mp4", True),
+        ("https://example.org/file.mp4?download=1", False),
+        ("https://vimeo.com/1084537?h=fixture", False),
+        ("https://www.instagram.com/p/XYZ/?%73ignature=fixture", False),
+        ("https://www.youtube.com/watch?v=aqz-KE-bpKQ&X-Amz-Signature=fixture", False),
+    ],
+)
+def test_shared_cache_avoids_access_parameters(url, allowed):
+    link = normalize(url)
+    assert shared_cache_allowed(link.url, link.platform) is allowed
 
 
 def test_redirects_preserve_share_query_and_cannot_change_provider_or_downgrade_tls():

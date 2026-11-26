@@ -80,6 +80,7 @@ TRACKING = frozenset(
     }
 )
 SIGNED = {"sig", "signature", "token", "policy", "key-pair-id"}
+ACCESS_QUERY = SIGNED | {"access", "access_token", "auth", "auth_token", "oauth_token", "key", "secret"}
 MEDIA_SUFFIXES = {
     **dict.fromkeys(("jpg", "jpeg", "png", "webp", "avif", "gif", "bmp"), "photo"),
     **dict.fromkeys(("mp4", "webm", "mov", "m4v", "mkv"), "video"),
@@ -287,13 +288,41 @@ def normalize(raw: str, extra: tuple[str, ...] = ()) -> Link:
 
 def find_links(text: str, entities: list[tuple[int, int, str]], limit: int) -> list[str]:
     candidates = [(offset, url) for offset, _, url in entities]
+    ranges = iter(sorted(entities, key=lambda entity: entity[0]))
+    entity = next(ranges, None)
+    covered_until = 0
+    previous = offset = 0
     for match in LINK.finditer(text):
-        offset = len(text[: match.start()].encode("utf-16-le")) // 2
-        if any(start <= offset < start + length for start, length, _ in entities):
-            continue
+        start = match.start()
+        if entities:
+            # Telegram entity positions count UTF-16 units. Scan each segment once.
+            offset += len(text[previous:start].encode("utf-16-le")) // 2
+            previous = start
+            while entity is not None and entity[0] <= offset:
+                covered_until = max(covered_until, entity[0] + entity[1])
+                entity = next(ranges, None)
+            if offset < covered_until:
+                continue
+        else:
+            offset = start
         url = match[0].rstrip(".,!;")
         for left, right in (("(", ")"), ("[", "]")):
-            while url.endswith(right) and url.count(right) > url.count(left):
-                url = url[:-1]
+            if url.endswith(right):
+                excess = min(url.count(right) - url.count(left), len(url) - len(url.rstrip(right)))
+                if excess > 0:
+                    url = url[:-excess]
         candidates.append((offset, url))
     return list(dict.fromkeys(url for _, url in sorted(candidates, key=lambda item: item[0])))[:limit]
+
+
+def shared_cache_allowed(url: str, platform: str) -> bool:
+    query = url.partition("?")[2]
+    if not query:
+        return True
+    if platform in ("direct", "generic", "redirect"):
+        return False
+    keys = (unquote_plus(part.partition("=")[0]).lower() for part in query.split("&"))
+    return not any(
+        key in ACCESS_QUERY or key.startswith(("x-amz-", "x-goog-")) or (key == "h" and platform == "vimeo")
+        for key in keys
+    )

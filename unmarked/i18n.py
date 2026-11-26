@@ -115,9 +115,9 @@ def admin_text(key: str, /, **values) -> str:
 
 MESSAGES = {
     "start": (
-        "Отправьте ссылку на открытую публикацию.",
-        "Send a public link.",
-        "Ochiq havolani yuboring.",
+        "Отправьте ссылку на открытый пост, видео или аудио. Например, из Instagram, TikTok или YouTube.",
+        "Send a public link to a post, video, or audio, for example from Instagram, TikTok, or YouTube.",
+        "Ochiq post, video yoki audio havolasini yuboring. Masalan, Instagram, TikTok yoki YouTube’dan.",
     ),
     "legacy_checkout": (
         "Загрузки бесплатны. Счёт больше не действует.",
@@ -125,12 +125,15 @@ MESSAGES = {
         "Yuklash bepul. Bu hisob endi amal qilmaydi.",
     ),
     "help": (
-        "Отправьте одну или несколько ссылок на открытые публикации.\n\n"
-        "Для длинного видео выберите разрешение или аудио. Остальное скачается автоматически.",
-        "Send one or more links to public posts. Short videos, photos, and music download automatically. "
+        "Отправьте одну или несколько ссылок на открытые публикации. Фото и короткие видео "
+        "из Instagram, TikTok, Threads, Pinterest и Facebook скачиваются автоматически.\n\n"
+        "Для длинных видео, например на YouTube, выберите доступное разрешение или формат аудио.",
+        "Send one or more links to public posts. Photos and short videos from Instagram, TikTok, Threads, "
+        "Pinterest, and Facebook download automatically. "
         "For long videos, choose an available resolution or audio format.",
-        "Ochiq postlarga bir yoki bir nechta havola yuboring. Qisqa video, rasm va musiqa avtomatik "
-        "yuklanadi. Uzun video uchun sifat yoki audio formatini tanlang.",
+        "Ochiq postlarga bir yoki bir nechta havola yuboring. Instagram, TikTok, Threads, Pinterest va "
+        "Facebook’dagi rasm va qisqa videolar avtomatik yuklanadi. Uzun video uchun mavjud sifat yoki "
+        "audio formatini tanlang.",
     ),
     "links_remaining": (
         "Отправьте оставшиеся ссылки отдельным сообщением.",

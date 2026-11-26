@@ -1183,3 +1183,73 @@ async def test_instant_file_id_delivery_respects_access_and_recovers_a_stale_hit
         retry = await queue.next()
         replay = await repo.job(retry)
         assert replay.user_id == 924 and replay.status_message == failed_job.status_message
+
+
+async def test_access_bearing_links_ignore_preexisting_shared_file_ids(services, telegram_ui, monkeypatch):
+    from time import time
+
+    from aiogram.methods import SendPhoto
+    from aiohttp import ClientSession
+
+    from unmarked.worker import Worker
+
+    repo, queue = services
+    ui = telegram_ui
+    url = OTHER + "?signature=fixture"
+    original_id = "canonical-media"
+    async with ClientSession() as http:
+        monkeypatch.setattr(http, "delete", MagicMock())
+        worker = Worker(repo.config, repo, queue, ui.bot, http)
+        extraction = AsyncMock(
+            return_value={
+                "media_id": original_id,
+                "files": [{"kind": "photo", "path": "media-0.jpg", "size": 100}],
+            }
+        )
+        monkeypatch.setattr(worker, "request", extraction)
+        await ui.feed(930, url)
+        first = await queue.next()
+        job = await repo.job(first)
+        legacy = [{"id": "legacy-file-id", "kind": "photo", "size": 100}]
+        key = worker.cache.file_key(job, original_id)
+        await repo.remember_media(job.url, original_id)
+        await repo.store_cache(key, legacy)
+        await worker.cache.remember(job, original_id, legacy, time() + 60)
+        await worker.run_one(first)
+
+        await ui.feed(931, url)
+        second = await queue.next()
+        assert (await repo.job(second)).status_message is not None
+        await worker.run_one(second)
+
+        assert extraction.await_count == 2
+        assert await repo.cache(key) == legacy
+        assert (await repo.job(second)).state == "success"
+        photos = [call.photo for call in ui.calls if isinstance(call, SendPhoto)]
+        assert len(photos) == 2 and all(not isinstance(photo, str) for photo in photos)
+
+
+async def test_expired_callback_answer_does_not_delay_a_selected_download(services, telegram_ui, monkeypatch):
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import AnswerCallbackQuery
+
+    repo, queue = services
+    ui = telegram_ui
+    user = 932
+    menu_id = await ui.feed(user, FIRST)
+    job_id = await queue.next()
+    await repo.claim(job_id, "inspector")
+    await repo.wait_for_selection(job_id, "inspector", {"choices": [{"key": "720"}]}, menu_id)
+    api = ui.bot.session.make_request
+
+    async def reject_callback(bot, method, timeout=None):
+        if isinstance(method, AnswerCallbackQuery):
+            raise TelegramBadRequest(method=method, message="query is too old")
+        return await api(bot, method, timeout)
+
+    monkeypatch.setattr(ui.bot.session, "make_request", reject_callback)
+    await ui.feed(user, data=f"f:{job_id}:720", message_id=menu_id)
+    assert await queue.counts() == 1
+    assert await queue.next() == job_id
+    selected = await repo.job(job_id)
+    assert selected.state == "queued" and selected.output == "720"

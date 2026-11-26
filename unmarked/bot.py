@@ -52,7 +52,7 @@ from unmarked.monitor import Monitor
 from unmarked.queue import Queue
 from unmarked.repository import Repository
 from unmarked.telegram_io import bot_for, erase, status
-from unmarked.urls import Link, Mode, find_links, needs_resolution, normalize
+from unmarked.urls import Link, Mode, find_links, needs_resolution, normalize, shared_cache_allowed
 
 ID = re.compile(r"^[0-9a-f]{32}$")
 router = Router(name="users")
@@ -201,7 +201,12 @@ async def submit(
     link = normalize(source, config.extra_hosts) if isinstance(source, str) else source
     output = output or ("inspect" if link.mode == Mode.FORMATS else link.mode.value)
     cached_key = None
-    if not replace and output != "inspect" and not needs_resolution(link):
+    if (
+        not replace
+        and output != "inspect"
+        and not needs_resolution(link)
+        and shared_cache_allowed(link.url, link.platform)
+    ):
         cached_key = DeliveryCache(queue.redis, repo).source_key(link.url, link.platform, output)
     async with queue.admission(config.max_queued_jobs, cached_key=cached_key) as cached:
         job_id = uuid4().hex
@@ -299,15 +304,18 @@ async def media_action(
             raise Failure(Code.EXPIRED)
         async with queue.admission(config.max_queued_jobs):
             job = await repo.choose(token, user_id, output, message.message_id, caption=bool(message.photo))
-            await query.answer()
-            await status(
-                bot,
-                user_id,
-                message.message_id,
-                progress(lang, token, "processing"),
-                caption=bool(message.photo),
-            )
-            await publish(queue, job)
+            try:
+                with contextlib.suppress(TelegramAPIError, TimeoutError):
+                    await query.answer()
+                await status(
+                    bot,
+                    user_id,
+                    message.message_id,
+                    progress(lang, token, "processing"),
+                    caption=bool(message.photo),
+                )
+            finally:
+                await publish(queue, job)
     elif kind == "m":
         raw = await queue.redis.get(f"unmarked:convert:{token}")
         grant = json.loads(raw) if raw else {}

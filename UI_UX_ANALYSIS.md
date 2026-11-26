@@ -1,0 +1,7 @@
+# Telegram interfeysi
+
+- `OBSERVED` · `SA-002`. `/start` ruscha xabarda foydalanuvchidan publikatsiya havolasini yuborishni so‘raydi va to‘rtta platformani misol qiladi. `SOURCE CODE VERIFIED` · `UR-001`. Unmarked Robot xuddi shu to‘g‘ridan-to‘g‘ri qadamni brend sarlavhasi va ochiq post, video yoki audio misollari bilan beradi.
+- `OBSERVED` · `SA-003/004`. `/help` va havolasiz matnga bir xil umumiy rad javobi qaytdi. Unda media turlari platformalar bo‘yicha yozilgan. `SOURCE CODE VERIFIED` · `UR-001`. Unmarked Robot `/help` orqali yuklash tartibini tushuntiradi, havolasiz matnda esa havola so‘raydi va yordam tugmasini beradi. Amaldagi yordam va til tugmalari saqlandi.
+- `OBSERVED` · `SA-005`. YouTube uchun maxsus rad javobi qaytdi. `SOURCE CODE VERIFIED` · `UR-002`. Unmarked Robot bitta matnli variantlar ekranini beradi. Video tugmalari bir qatorda uchtagacha, audio ikkitagacha, bekor qilish alohida qatorda. Rozilik bosqichi qo‘shilmadi.
+- `SOURCE CODE VERIFIED` · `UR-002`. Ochiq qisqa post havolasi avtomatik yuboriladi. Bitta holat xabari ishlatiladi va fayl qaytgach o‘chiriladi. Yaqinda tekshirilgan `file_id` mavjud bo‘lsa, alohida yuklanish xabari kerak bo‘lmaydi.
+- `UNKNOWN`. SaveAsBot buyruqlar menyusi tarkibi, live yuklanish animatsiyasi, tugma callback’lari, caption, albom, audio va video preview hamda faylga yetib borishdagi o‘zgarishlar bo‘yicha nazoratli dalil kerak. Telegram Desktop accessibility matni tugmalar joylashuvini to‘liq ko‘rsatmadi.

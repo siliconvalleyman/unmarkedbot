@@ -97,6 +97,8 @@ Set `ADMIN_USER_ID` to the owner's numeric Telegram user ID and open the bot's p
 
 A recently verified Telegram File ID can be delivered without a separate progress message. Cache hits still pass normal queue admission, per-user access checks, and the worker lease. If Telegram rejects the cached ID or the verified entry expires before the worker starts, the bot restores progress and uses its existing download path. PostgreSQL resolves a verified source alias and its requested format in one lookup when the Redis entry is absent. HTTP fetch and staged multipart remain available for media that needs validation, merging, or conversion.
 
+Links with recognized access parameters or signatures, and direct or generic media links with query strings, are retrieved fresh. They bypass shared Telegram file IDs, redirect results and format metadata so one request cannot reuse another request's authorization.
+
 ### Monitoring configuration
 
 The default sampler runs every 30 seconds. Alerts require two successive unhealthy observations and are deduplicated while open. After recovery, the same incident type has a cooldown. Telegram outages can delay delivery until connectivity returns.
