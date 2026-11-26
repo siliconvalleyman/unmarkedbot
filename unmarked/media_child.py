@@ -12,30 +12,57 @@ from urllib.parse import urljoin, urlsplit
 import requests
 
 from unmarked.config import Config
-from unmarked.errors import Code, Failure, extract_failure, provider_rate
+from unmarked.errors import Code, Failure, extract_failure, source_http_failure
 from unmarked.formats import Choice, choices, compatible, is_audio_output, positive
 from unmarked.gallery import (
     Attachment,
     anonymous_http,
     attachment,
     gallery_items,
+    instagram_public_photo,
     resolve_link,
     threads_items,
+    vimeo_public_player,
 )
 from unmarked.progress import TransferProgress
+from unmarked.timing import ENGINES, FALLBACKS, engine, fallback, phase
 from unmarked.timing import TIMINGS as TIMINGS
-from unmarked.timing import phase
 from unmarked.transcode import audio_file, deliver_image, thumbnail, video_file
 from unmarked.urls import ADAPTERS, Link, Mode, digest, http_parts, normalize
 
 BANDWIDTH: ContextVar[int] = ContextVar("bandwidth", default=0)
-FALLBACK_ERRORS = (Code.FORMAT, Code.UNAVAILABLE, Code.SIZE, Code.PROCESS)
+REFRESH_ERRORS = {Code.SOURCE_FORBIDDEN, Code.NOT_FOUND, Code.MEDIA_EXPIRED}
+FALLBACK_ERRORS = REFRESH_ERRORS | {
+    Code.FORMAT,
+    Code.UNAVAILABLE,
+    Code.SIZE,
+    Code.PROCESS,
+    Code.EXTRACTOR,
+    Code.EXTRACTOR_OUTDATED,
+    Code.DOWNLOAD,
+    Code.NETWORK,
+    Code.TIMEOUT,
+    Code.SOURCE_UNAVAILABLE,
+}
 DIRECT_GALLERIES = {"instagram", "tiktok", "facebook", "pinterest"}
 
 
 class ExpiredRendition(Failure):
     def __init__(self):
-        super().__init__(Code.UNAVAILABLE)
+        super().__init__(Code.MEDIA_EXPIRED, http_status=410)
+
+
+def extraction_error(exc: Exception, *, rendition: bool = False) -> Failure:
+    if isinstance(exc, Failure):
+        return exc
+    if isinstance(exc, requests.Timeout):
+        failure = Failure(Code.TIMEOUT)
+    elif isinstance(exc, requests.ConnectionError):
+        failure = Failure(Code.NETWORK)
+    else:
+        failure = extract_failure(str(exc), exc, rendition=rendition)
+    failure.download_stage = getattr(exc, "download_stage", "download" if rendition else "metadata")
+    return failure
 
 
 def youtube_dl(params):
@@ -58,13 +85,21 @@ class Quiet:
 
 
 @phase("download")
-def fetch(session, url: str, target: Path, ceiling: int, *, progress: Path | None = None) -> str:
+def fetch(
+    session,
+    url: str,
+    target: Path,
+    ceiling: int,
+    *,
+    progress: Path | None = None,
+    headers: tuple[tuple[str, str], ...] = (),
+) -> str:
     count = 0
     validator = None
     original_total = 0
     for retry in range(2):
         try:
-            with media_response(session, url, count if retry else 0, validator) as response:
+            with media_response(session, url, count if retry else 0, validator, headers) as response:
                 http_parts(response.url)
                 length = response.headers.get("content-length", "")
                 identity = response.headers.get("Content-Encoding", "identity").lower() == "identity"
@@ -135,8 +170,8 @@ def fetch(session, url: str, target: Path, ceiling: int, *, progress: Path | Non
 
 
 @contextmanager
-def media_response(session, url: str, offset: int, validator: str | None):
-    headers = {"Accept-Encoding": "identity"}
+def media_response(session, url: str, offset: int, validator: str | None, supplied=()):
+    headers = {**dict(supplied), "Accept-Encoding": "identity"}
     if offset and validator:
         headers.update({"Range": f"bytes={offset}-", "If-Range": validator})
     for _ in range(8):
@@ -149,7 +184,7 @@ def media_response(session, url: str, offset: int, validator: str | None):
                 url = urljoin(url, location)
                 target, _ = http_parts(url)
                 if parts.scheme == "https" and target.scheme != "https":
-                    raise Failure(Code.RESTRICTED)
+                    raise Failure(Code.URL)
                 continue
             check_media_response(response)
             yield response
@@ -158,14 +193,10 @@ def media_response(session, url: str, offset: int, validator: str | None):
 
 
 def check_media_response(response):
-    if response.status_code == 429:
-        raise provider_rate(response.headers.get("Retry-After", ""))
-    if response.status_code in (401, 403):
-        raise Failure(Code.RESTRICTED)
-    if response.status_code >= 500:
-        raise Failure(Code.NETWORK)
     if response.status_code == 410:
         raise ExpiredRendition()
+    if failure := source_http_failure(response.status_code, response.headers, rendition=True):
+        raise failure
     if response.status_code not in (200, 206) or response.headers.get("Content-Type", "").lower().startswith(
         "text/html"
     ):
@@ -183,8 +214,23 @@ def write_progress(path: Path, value: TransferProgress) -> None:
 def gallery_for(link: Link, session, config: Config) -> list[Attachment]:
     with phase("metadata"):
         if link.platform == "threads":
+            engine("threads_metadata")
             return threads_items(link, session, config.max_attachments)
-        return gallery_items(link, config.proxy_url, config.max_attachments)
+        engine("gallery_dl")
+        try:
+            return gallery_items(link, config.proxy_url, config.max_attachments)
+        except Failure as exc:
+            if (
+                link.platform != "instagram"
+                or exc.code not in (Code.AUTH, Code.SOURCE_FORBIDDEN)
+                or exc.http_status not in (401, 403)
+            ):
+                raise
+            engine("instagram_embed")
+            if not (photo := instagram_public_photo(link, session)):
+                raise
+            fallback(exc)
+            return [photo]
 
 
 def gallery_files(items: list[Attachment], session, work: Path, limit: int, budget: int) -> list[dict]:
@@ -197,18 +243,46 @@ def gallery_files(items: list[Attachment], session, work: Path, limit: int, budg
             ceiling = remaining if item.kind == "video" else min(limit, remaining)
             raw = work / f"source-{index}"
             try:
-                mime = fetch(session, item.url, raw, ceiling, progress=work / "progress")
+                mime = fetch(
+                    session, item.url, raw, ceiling, progress=work / "progress", headers=item.headers
+                )
                 kind = auto_kind(item.kind, mime, item.url)
                 results.append(convert(raw, None, kind, work, index, limit, len(items) == 1))
             finally:
                 raw.unlink(missing_ok=True)
-    except ExpiredRendition:
-        for result in results:
-            for name in (result["path"], result.get("thumbnail")):
-                if name:
-                    (work / name).unlink(missing_ok=True)
+    except (Failure, requests.RequestException, OSError):
+        for pattern in ("media-*", "thumb-*"):
+            for artifact in work.glob(pattern):
+                artifact.unlink(missing_ok=True)
         raise
     return results
+
+
+def transfer_gallery(link, items, session, work, limit, budget, config, *, audio=False):
+    def transfer(renditions):
+        if not audio:
+            return gallery_files(renditions, session, work, limit, budget)
+        selected = next((entry for entry in renditions if entry.kind == "audio"), None)
+        selected = selected or next((entry for entry in renditions if entry.kind == "video"), None)
+        if selected is None:
+            raise Failure(Code.FORMAT)
+        raw = work / "source"
+        try:
+            fetch(session, selected.url, raw, budget, progress=work / "progress", headers=selected.headers)
+            return [convert(raw, None, "mp3", work, 0, limit, False)]
+        finally:
+            raw.unlink(missing_ok=True)
+
+    try:
+        return transfer(items)
+    except Failure as exc:
+        if exc.code not in REFRESH_ERRORS:
+            raise
+        fallback(exc)
+        refreshed = gallery_for(link, session, config)
+        if len(refreshed) < len(items) or refreshed == items:
+            raise
+        return transfer(refreshed)
 
 
 def auto_kind(hint: str, mime: str, url: str) -> str:
@@ -233,6 +307,7 @@ def process(request: dict, work: Path, config: Config) -> dict:
             direct = attachment(link.url)
             direct_kind = direct.kind if direct else None
             if direct_kind and mode in ("auto", "mp3", "m4a"):
+                engine("native_http")
                 if direct_kind == "photo" and mode != "auto":
                     raise Failure(Code.FORMAT)
                 kind = direct_kind if mode == "auto" else mode
@@ -248,37 +323,39 @@ def process(request: dict, work: Path, config: Config) -> dict:
                     kind = auto_kind(kind, detected, link.url)
                 return {"media_id": media_id, "files": [convert(raw, None, kind, work, 0, limit, True)]}
         gallery = []
+        first_failure = None
+        item_count = 0
         native_tiktok = link.platform == "tiktok" and "/video/" in urlsplit(link.url).path and mode == "auto"
         if not native_tiktok and mode in ("auto", "mp3") and adapter and adapter.gallery:
-            gallery = gallery_for(link, session, config)
-        if gallery and mode == "auto":
-            direct_gallery = len(gallery) > 1 or gallery[0].kind in ("photo", "audio")
-            if direct_gallery or link.platform in DIRECT_GALLERIES:
-                try:
-                    try:
-                        files = gallery_files(gallery, session, work, limit, budget)
-                    except ExpiredRendition:
-                        refreshed = gallery_for(link, session, config)
-                        if not refreshed:
-                            raise
-                        files = gallery_files(refreshed, session, work, limit, budget)
-                    return {
-                        "media_id": media_id,
-                        "files": files,
-                    }
-                except Failure as exc:
-                    if direct_gallery or exc.code not in FALLBACK_ERRORS:
+            try:
+                gallery = gallery_for(link, session, config)
+            except (Failure, requests.RequestException) as exc:
+                first_failure = extraction_error(exc)
+                if first_failure.retry_after or first_failure.code not in FALLBACK_ERRORS:
+                    if first_failure is exc:
                         raise
-                    # This rendition is unusable. Try the extractor's other public formats once.
+                    raise first_failure from exc
+                fallback(first_failure)
+        if gallery:
+            whole_gallery = len(gallery) > 1 or gallery[0].kind in ("photo", "audio")
+            if mode == "mp3" or whole_gallery or link.platform in DIRECT_GALLERIES:
+                try:
+                    files = transfer_gallery(
+                        link, gallery, session, work, limit, budget, config, audio=mode == "mp3"
+                    )
+                    return {"media_id": media_id, "files": files}
+                except (Failure, requests.RequestException) as exc:
+                    first_failure = extraction_error(exc, rendition=True)
+                    if (
+                        (mode == "auto" and whole_gallery)
+                        or first_failure.retry_after
+                        or first_failure.code not in FALLBACK_ERRORS
+                    ):
+                        if first_failure is exc:
+                            raise
+                        raise first_failure from exc
+                    fallback(first_failure)
                     gallery = []
-        if gallery and mode == "mp3":
-            selected = next((entry for entry in gallery if entry.kind == "audio"), None)
-            selected = selected or next((entry for entry in gallery if entry.kind == "video"), None)
-            if selected is None:
-                raise Failure(Code.FORMAT)
-            raw = work / "source"
-            fetch(session, selected.url, raw, budget, progress=work / "progress")
-            return {"media_id": media_id, "files": [convert(raw, None, mode, work, 0, limit, False)]}
 
         last_progress = 0.0
 
@@ -332,6 +409,7 @@ def process(request: dict, work: Path, config: Config) -> dict:
             with available as downloader:
                 saved = request.get("snapshot")
                 if saved and saved.get("limit") == limit and mode in saved.get("modes", ()):
+                    engine("yt_dlp_snapshot")
                     try:
                         return {
                             "media_id": saved["media_id"],
@@ -339,24 +417,36 @@ def process(request: dict, work: Path, config: Config) -> dict:
                         }
                     except (Failure, DownloadError, ExtractorError) as exc:
                         # Signed transport URLs may expire or be withdrawn before the menu does.
-                        failure = exc if isinstance(exc, Failure) else extract_failure(str(exc))
-                        if failure.code not in (Code.NETWORK, Code.UNAVAILABLE, Code.FORMAT):
+                        failure = extraction_error(exc, rendition=True)
+                        if failure.code not in REFRESH_ERRORS | {Code.NETWORK, Code.UNAVAILABLE, Code.FORMAT}:
                             raise
+                        fallback(failure)
+                        first_failure = failure
+                engine("yt_dlp")
                 with phase("metadata"):
-                    info = downloader.extract_info(link.url, download=False)
+                    try:
+                        info = downloader.extract_info(link.url, download=False)
+                    except (DownloadError, ExtractorError) as exc:
+                        failure = extraction_error(exc)
+                        if link.platform != "vimeo" or failure.code != Code.EXTRACTOR:
+                            raise
+                        engine("vimeo_oembed")
+                        if not (player := vimeo_public_player(link, session)):
+                            raise
+                        fallback(failure)
+                        engine("yt_dlp")
+                        info = downloader.extract_info(player, download=False)
                 if not info or info.get("is_live"):
                     raise Failure(Code.UNAVAILABLE)
                 entries = [entry for entry in info.get("entries", [info]) if entry][: config.max_attachments]
                 if not entries:
                     raise Failure(Code.UNAVAILABLE)
-                for entry in entries:
-                    if entry.get("availability") in {
-                        "private",
-                        "premium_only",
-                        "subscriber_only",
-                        "needs_auth",
-                    }:
-                        raise Failure(Code.RESTRICTED)
+                item_count = len(entries)
+                for entry in [info, *entries]:
+                    if entry.get("availability") == "private":
+                        raise Failure(Code.PRIVATE)
+                    if entry.get("availability") in {"premium_only", "subscriber_only", "needs_auth"}:
+                        raise Failure(Code.AUTH)
                     if entry.get("has_drm"):
                         raise Failure(Code.RESTRICTED)
                 extractor = str(info.get("extractor_key") or info.get("extractor") or "")
@@ -379,24 +469,32 @@ def process(request: dict, work: Path, config: Config) -> dict:
                     files.append(download(downloader, entry, mode, work, index, limit, remaining))
                 return {"media_id": media_id, "files": files}
         except (DownloadError, ExtractorError, Failure) as exc:
-            failure = exc if isinstance(exc, Failure) else extract_failure(str(exc))
-            if native_tiktok and failure.code in FALLBACK_ERRORS:
-                gallery = gallery_for(link, session, config)
+            failure = extraction_error(exc)
+            if native_tiktok and not failure.retry_after and failure.code in FALLBACK_ERRORS:
+                fallback(failure)
+                try:
+                    gallery = gallery_for(link, session, config)
+                except Failure as alternate:
+                    if alternate.code not in (Code.EXTRACTOR, Code.NOT_FOUND, Code.UNAVAILABLE):
+                        raise
                 if gallery:
-                    return {
-                        "media_id": media_id,
-                        "files": gallery_files(gallery, session, work, limit, budget),
-                    }
-            if not gallery or mode != "auto" or failure.code not in FALLBACK_ERRORS:
-                if failure is exc:
-                    raise
-                raise failure from exc
-            raw = work / "source"
-            fetch(session, gallery[0].url, raw, budget, progress=work / "progress")
-            return {
-                "media_id": media_id,
-                "files": [convert(raw, None, gallery[0].kind, work, 0, limit, True)],
-            }
+                    files = transfer_gallery(link, gallery, session, work, limit, budget, config)
+                    return {"media_id": media_id, "files": files}
+            if (
+                gallery
+                and mode == "auto"
+                and item_count <= len(gallery)
+                and not failure.retry_after
+                and failure.code in FALLBACK_ERRORS
+            ):
+                fallback(failure)
+                files = transfer_gallery(link, gallery, session, work, limit, budget, config)
+                return {"media_id": media_id, "files": files}
+            if first_failure and failure.code in (Code.EXTRACTOR, Code.UNAVAILABLE, Code.FORMAT):
+                failure = first_failure
+            if failure is exc:
+                raise
+            raise failure from exc
 
 
 def inspect(info: dict, media_id: str) -> dict:
@@ -509,18 +607,23 @@ def download(ydl, entry: dict, mode: str, work: Path, index: int, limit: int, bu
                 mode != "auto" or index_option == len(options) - 1,
             )
         except (Failure, DownloadError, ExtractorError) as exc:
-            failure = exc if isinstance(exc, Failure) else extract_failure(str(exc))
+            failure = extraction_error(exc, rendition=True)
             auto_fallback = mode == "auto" and failure.code in (Code.SIZE, Code.PROCESS)
             transport_fallback = explicit_video and failure.code in (
                 Code.NETWORK,
                 Code.TIMEOUT,
                 Code.UNAVAILABLE,
                 Code.FORMAT,
+                Code.SOURCE_UNAVAILABLE,
+                Code.DOWNLOAD,
+                *REFRESH_ERRORS,
             )
-            if not (auto_fallback or transport_fallback):
+            if failure.retry_after or not (auto_fallback or transport_fallback):
                 if failure is exc:
                     raise
                 raise failure from exc
+            if index_option + 1 < len(options):
+                fallback(failure)
             last_error = failure
         finally:
             main.unlink(missing_ok=True)
@@ -560,8 +663,8 @@ def get_stream(ydl, entry: dict, formats: dict, option: Choice, main: Path, extr
         if not ok or not target.is_file() or not target.stat().st_size:
             detail = ydl.params["logger"].last_error
             if detail:
-                raise extract_failure(detail)
-            raise Failure(Code.SIZE if not ok else Code.UNAVAILABLE)
+                raise extract_failure(detail, rendition=True)
+            raise Failure(Code.SIZE if not ok else Code.DOWNLOAD)
 
 
 @phase("processing")
@@ -589,6 +692,10 @@ def main():
     work = Path.cwd()
     timings: dict[str, float] = {}
     TIMINGS.set(timings)
+    engines: list[str] = []
+    ENGINES.set(engines)
+    fallbacks: list[dict] = []
+    FALLBACKS.set(fallbacks)
     try:
         request = json.loads(sys.stdin.read(32768))
         BANDWIDTH.set(request.get("rate", 0))
@@ -600,9 +707,7 @@ def main():
             resource.setrlimit(resource.RLIMIT_FSIZE, (request["budget"], request["budget"]))
         result = process(request, work, Config())
     except Failure as exc:
-        result = {"error": exc.code.value, "stage": getattr(exc, "download_stage", "extractor")}
-        if exc.retry_after:
-            result["retry_after"] = exc.retry_after
+        result = {**exc.response(), "stage": getattr(exc, "download_stage", "extractor")}
     except requests.Timeout as exc:
         result = {"error": Code.TIMEOUT.value, "stage": getattr(exc, "download_stage", "extractor")}
     except requests.RequestException as exc:
@@ -614,10 +719,10 @@ def main():
         }
     except Exception as exc:
         result = {
-            "error": extract_failure(str(exc)).code.value,
+            **extract_failure(str(exc), exc).response(),
             "stage": getattr(exc, "download_stage", "extractor"),
         }
-    print(json.dumps({**result, "timings": timings}), flush=True)
+    print(json.dumps({**result, "timings": timings, "engines": engines, "fallbacks": fallbacks}), flush=True)
 
 
 if __name__ == "__main__":

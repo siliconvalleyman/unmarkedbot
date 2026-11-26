@@ -11,6 +11,7 @@ from unmarked.i18n import METRIC_LABELS, tr
 from unmarked.metrics import performance_summary
 from unmarked.models import Job, Platform
 from unmarked.repository import now
+from unmarked.timing import ENGINE_NAMES
 from unmarked.urls import ADAPTERS
 
 PLATFORMS = {item.name for item in ADAPTERS} | {"generic", "direct", "redirect"}
@@ -180,9 +181,19 @@ def diagnostic(history):
         for key, value in data.get("timings", {}).items()
         if key in STAGES and isinstance(value, (int, float))
     ]
+    context = []
+    http_status = data.get("http_status")
+    if type(http_status) is int and 400 <= http_status < 600:
+        context.append(f"HTTP · {http_status}")
+    engines = data.get("engines")
+    if isinstance(engines, list):
+        names = [name for name in engines[:8] if isinstance(name, str) and name in ENGINE_NAMES]
+        if names:
+            context.append("Загрузчики · " + " → ".join(names))
     return (
         f"Запрос · {history.job_id}\n{history.platform} · {history.created_at:%d.%m.%Y %H:%M} UTC\n"
-        f"Ошибка · {error}\nЭтап · {STAGE_LABELS.get(stage, UNAVAILABLE)}\n\n" + "\n".join(elapsed)
+        f"Ошибка · {error}\nЭтап · {STAGE_LABELS.get(stage, UNAVAILABLE)}\n"
+        + "\n".join([*context, "", *elapsed])
     )
 
 

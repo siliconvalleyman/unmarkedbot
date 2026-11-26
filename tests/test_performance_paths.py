@@ -258,7 +258,8 @@ def test_gallery_preserves_provider_access_and_rate_limit_failures(monkeypatch, 
     monkeypatch.setattr(extractor, "find", lambda _: Rejected())
     with pytest.raises(Failure) as rejected:
         gallery.gallery_items(normalize("https://www.instagram.com/p/fixture/"), "http://proxy.test", 1)
-    assert rejected.value.code == (Code.RATE if status == 429 else Code.RESTRICTED)
+    assert rejected.value.code == {401: Code.AUTH, 403: Code.SOURCE_FORBIDDEN, 429: Code.RATE}[status]
+    assert rejected.value.http_status == status
 
 
 def test_tiktok_single_rendition_can_follow_a_native_format_failure(monkeypatch, tmp_path):

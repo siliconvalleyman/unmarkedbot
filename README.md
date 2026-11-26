@@ -8,7 +8,7 @@ The bot handles public media that the requester is authorized to download. The a
 
 Paste links in text or use Telegram’s embedded links. Direct image, video and audio URLs with recognized file extensions work on public hosts. The bot follows supported platform share links and the public shorteners `bit.ly`, `tinyurl.com`, `is.gd` and `t.co` through its egress proxy. Independent links can finish in any order. Within a post, attachments retain their source order. Photos and videos can share an album, while audio and documents each use their own group of up to ten items. Compatible images retain their source bytes before upload. Telegram can process photos after upload. [Telegram media groups](https://core.telegram.org/bots/api#sendmediagroup)
 
-See the [media recognition validation report](benchmarks/smart-recognition-report.md) for benchmark results, platform coverage and deployment details.
+See the [media recognition validation report](benchmarks/smart-recognition-report.md) for benchmark results, platform coverage and deployment details. The [download recovery report](DOWNLOAD_RECOVERY.md) records provider error classification, public fallback behavior and repeatable benchmarks.
 
 ## Deploy with Docker Compose
 

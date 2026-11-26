@@ -258,6 +258,61 @@ MESSAGES = {
         "The media is private or requires access.",
         "Material yopiq yoki ruxsat talab qiladi.",
     ),
+    Code.PRIVATE: (
+        "Публикация закрыта. Отправьте ссылку на открытую публикацию.",
+        "This post is private. Send a link to a public post.",
+        "Post yopiq. Ochiq post havolasini yuboring.",
+    ),
+    Code.AUTH: (
+        "Источник требует авторизации для этого запроса.",
+        "The source requires authorization for this request.",
+        "Manba ushbu so‘rov uchun avtorizatsiya talab qildi.",
+    ),
+    Code.SOURCE_FORBIDDEN: (
+        "Источник отклонил запрос на загрузку. Можно попробовать другую ссылку.",
+        "The source rejected the download request. Try another link.",
+        "Manba yuklash so‘rovini rad etdi. Boshqa havolani sinab ko‘ring.",
+    ),
+    Code.SOURCE_CHALLENGE: (
+        "Источник требует дополнительной проверки. Загрузка остановлена.",
+        "The source requires additional verification. The download stopped.",
+        "Manba qo‘shimcha tasdiqlashni talab qildi. Yuklash to‘xtatildi.",
+    ),
+    Code.SOURCE_UNAVAILABLE: (
+        "Источник временно недоступен. Попробуйте позже.",
+        "The source is temporarily unavailable. Try again later.",
+        "Manba vaqtincha ishlamayapti. Keyin qayta urining.",
+    ),
+    Code.NOT_FOUND: (
+        "Публикация не найдена. Проверьте ссылку.",
+        "The post was not found. Check the link.",
+        "Post topilmadi. Havolani tekshiring.",
+    ),
+    Code.DELETED: (
+        "Публикация удалена или больше недоступна по этой ссылке.",
+        "This post was removed or is no longer available at this link.",
+        "Post o‘chirilgan yoki bu havola orqali endi ochilmaydi.",
+    ),
+    Code.MEDIA_EXPIRED: (
+        "Срок действия ссылки на файл истёк. Отправьте ссылку на саму публикацию.",
+        "The file link expired. Send the link to the post itself.",
+        "Fayl havolasining muddati tugagan. Postning o‘ziga havola yuboring.",
+    ),
+    Code.EXTRACTOR: (
+        "Не удалось получить данные публикации. Попробуйте другую ссылку.",
+        "Could not read the post. Try another link.",
+        "Post ma’lumotlarini olib bo‘lmadi. Boshqa havolani sinab ko‘ring.",
+    ),
+    Code.EXTRACTOR_OUTDATED: (
+        "Модулю загрузки для этого источника требуется обновление.",
+        "The downloader for this source needs an update.",
+        "Bu manbaning yuklash modulini yangilash kerak.",
+    ),
+    Code.DOWNLOAD: (
+        "Не удалось скачать файл с источника.",
+        "Could not download the file from the source.",
+        "Faylni manbadan yuklab bo‘lmadi.",
+    ),
     Code.FORMAT: (
         "Подходящий формат недоступен.",
         "A compatible format is unavailable.",

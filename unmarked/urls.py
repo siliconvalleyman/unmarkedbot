@@ -79,7 +79,7 @@ TRACKING = frozenset(
         "mibextid",
     }
 )
-SIGNED = {"sig", "signature", "token", "policy", "key-pair-id"}
+SIGNED = {"sig", "signature", "token", "access_token", "auth_token", "oauth_token", "policy", "key-pair-id"}
 ACCESS_QUERY = SIGNED | {"access", "access_token", "auth", "auth_token", "oauth_token", "key", "secret"}
 MEDIA_SUFFIXES = {
     **dict.fromkeys(("jpg", "jpeg", "png", "webp", "avif", "gif", "bmp"), "photo"),
@@ -147,7 +147,7 @@ def redirect_target(source: Link, target: str, extra: tuple[str, ...]) -> Link:
     if (urlsplit(source.url).scheme == "https" and parts.scheme != "https") or (
         source.platform != "redirect" and source.platform != link.platform
     ):
-        raise Failure(Code.RESTRICTED)
+        raise Failure(Code.URL)
     return link
 
 
@@ -236,7 +236,7 @@ def normalize(raw: str, extra: tuple[str, ...] = ()) -> Link:
             path, query = "/watch", [("v", video_id)]
         canonical_query = urlencode(query)
     elif adapter.name == "instagram":
-        match = re.match(r"^/(?:p|reels?|tv)/([\w-]+)", path)
+        match = re.fullmatch(r"/(?:p|reels?|tv)/([\w-]+)/?", path)
         if match:
             host, path, canonical_query = "www.instagram.com", f"/p/{match[1]}/", ""
     elif adapter.name == "tiktok":

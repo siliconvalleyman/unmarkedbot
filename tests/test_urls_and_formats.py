@@ -118,8 +118,9 @@ def test_redirects_preserve_share_query_and_cannot_change_provider_or_downgrade_
             redirect_target(share, target, ())
 
 
-def test_provider_forbidden_is_reported_as_restricted():
-    assert extract_failure("Unable to download webpage: HTTP Error 403: Forbidden").code == Code.RESTRICTED
+def test_provider_forbidden_is_not_evidence_of_private_media():
+    failure = extract_failure("Unable to download webpage: HTTP Error 403: Forbidden")
+    assert failure.code == Code.SOURCE_FORBIDDEN and failure.http_status == 403
 
 
 @pytest.mark.parametrize(
@@ -271,8 +272,8 @@ def test_localization_and_errors():
     assert language("uz-UZ") == "uz" and language("it") == "ru"
     assert all(len(items) == len(LANGUAGES) for items in MESSAGES.values())
     assert tr("en", Code.TIMEOUT) != tr("ru", Code.TIMEOUT)
-    assert extract_failure("ERROR: sign in to confirm").code == Code.RESTRICTED
-    assert extract_failure("The web client only works when logged-in").code == Code.RESTRICTED
+    assert extract_failure("ERROR: sign in to confirm").code == Code.AUTH
+    assert extract_failure("The web client only works when logged-in").code == Code.EXTRACTOR
     assert extract_failure("HTTP Error 429").code == Code.RATE
     assert provider_rate("30").retry_after == 30
     assert provider_rate("bad-header").retry_after == 0

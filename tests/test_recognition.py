@@ -165,7 +165,7 @@ async def test_redirect_resolver_validates_every_hop_and_keeps_provider_retry_af
             for suffix, expected in (
                 ("initial", {"url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ"}),
                 ("unsafe", {"error": "url", "retry_after": 0}),
-                ("busy", {"error": "rate", "retry_after": 27}),
+                ("busy", {"error": "rate", "retry_after": 27, "http_status": 429}),
                 ("loop", {"error": "unavailable", "retry_after": 0}),
             ):
                 response = await client.post("/resolve", json={"url": f"http://bit.ly/{suffix}"})

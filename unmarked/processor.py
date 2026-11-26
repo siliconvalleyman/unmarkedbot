@@ -15,7 +15,7 @@ from urllib.parse import urljoin
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, web
 
 from unmarked.config import MB, Config
-from unmarked.errors import Code, Failure, provider_rate
+from unmarked.errors import Code, Failure, source_http_failure
 from unmarked.formats import is_audio_output
 from unmarked.resources import Resources, headroom, resources
 from unmarked.urls import needs_resolution, normalize, redirect_target, shared_cache_allowed
@@ -199,19 +199,15 @@ def make_app(config: Config) -> web.Application:
                     async with app[outbound].get(
                         link.url, proxy=config.proxy_url, allow_redirects=False
                     ) as response:
-                        if response.status == 429:
-                            raise provider_rate(response.headers.get("Retry-After", ""))
-                        if response.status in (401, 403):
-                            raise Failure(Code.RESTRICTED)
-                        if response.status >= 500:
-                            raise Failure(Code.NETWORK)
+                        if failure := source_http_failure(response.status, response.headers):
+                            raise failure
                         location = response.headers.get("Location")
                         if response.status not in (301, 302, 303, 307, 308) or not location:
                             raise Failure(Code.UNAVAILABLE)
                         link = redirect_target(link, urljoin(link.url, location), config.extra_hosts)
             return web.json_response({"url": link.url})
         except Failure as exc:
-            return web.json_response({"error": exc.code.value, "retry_after": exc.retry_after})
+            return web.json_response(exc.response())
         except TimeoutError:
             return web.json_response({"error": Code.TIMEOUT.value})
         except ClientError:

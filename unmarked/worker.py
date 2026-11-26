@@ -4,7 +4,7 @@ import json
 import signal
 import tempfile
 from pathlib import Path
-from time import perf_counter, time
+from time import monotonic, perf_counter, time
 from uuid import uuid4
 
 from aiogram import Bot
@@ -49,11 +49,12 @@ from unmarked.telegram_io import (
     stale_file,
     status,
 )
-from unmarked.urls import Mode, needs_resolution, normalize, shared_cache_allowed
+from unmarked.urls import ADAPTERS, Mode, needs_resolution, normalize, shared_cache_allowed
 
 TRANSIENT = (RedisError, SQLAlchemyError, TelegramAPIError, ClientError, OSError, TimeoutError)
 PROGRESS_INTERVAL = 8
 PROGRESS_STEP = 15
+PROVIDERS = {adapter.name for adapter in ADAPTERS}
 
 
 class ColdLaneFull(Exception):
@@ -76,6 +77,7 @@ class Worker:
             max(0, config.delivery_concurrency - config.worker_concurrency - 1)
         )
         self.inflight: dict[str, asyncio.Event] = {}
+        self.throttled_until: dict[str, float] = {}
         self.metrics = Metrics(queue.redis)
         self.identity = uuid4().hex
 
@@ -175,6 +177,11 @@ class Worker:
             return
         except Failure as exc:
             code, delay = exc.code, exc.retry_after
+            trace.capture(exc.response())
+            if code == Code.RATE and exc.http_status == 429 and job.platform in PROVIDERS:
+                self.throttled_until[job.platform] = max(
+                    self.throttled_until.get(job.platform, 0.0), monotonic() + max(delay, 2**job.attempt)
+                )
         except TelegramRetryAfter as exc:
             code, delay = Code.UPLOAD, exc.retry_after
         except TelegramForbiddenError:
@@ -192,16 +199,18 @@ class Worker:
         except Exception as exc:
             log.error("unexpected_worker_error_%s", type(exc).__name__)
             code = Code.PROCESS
-        backoff = max(delay, 2**job.attempt)
+        backoff = max(delay, 2**job.attempt) + int(job.id[:2], 16) / 512
         time_left = (job.deadline_at - now()).total_seconds() if job.deadline_at else self.config.job_timeout
         if code in RETRYABLE and job.attempt < self.config.max_attempts and time_left > backoff:
             if due := await self.repo.retry(job.id, owner, backoff):
+                trace.report(job, "retry", code)
                 await self.schedule(job, due.timestamp())
                 await self.progress_status(job, lang, "retry")
                 return
             code = Code.CANCELLED
         trace.add("total", (now() - (job.queued_at or job.created_at)).total_seconds())
         await self.repo.finish(job.id, owner, code, diagnostics=trace.document())
+        trace.report(job, "cancelled" if code == Code.CANCELLED else "failed", code)
         if code != Code.CANCELLED:
             self.metrics.outcome(job.platform, False)
         if job.menu_message and job.menu_message != job.status_message:
@@ -217,6 +226,7 @@ class Worker:
             target = None
         fresh = target is None
         if target is None:
+            self.check_throttle(link.platform)
             async with self.http.post(
                 f"{self.config.processor_url}/resolve",
                 json={"url": link.url},
@@ -225,10 +235,10 @@ class Worker:
                 response.raise_for_status()
                 entry = await response.json()
             if "error" in entry:
-                raise Failure(Code(entry["error"]), retry_after=entry.get("retry_after", 0))
+                raise Failure.from_response(entry)
             target = normalize(entry["url"], self.config.extra_hosts)
         if needs_resolution(target) or link.platform not in ("redirect", target.platform):
-            raise Failure(Code.RESTRICTED)
+            raise Failure(Code.URL)
         if (
             cacheable
             and fresh
@@ -237,6 +247,13 @@ class Worker:
         ):
             await self.cache.put(key, {"url": target.url}, 60)
         return target
+
+    def check_throttle(self, platform: str) -> None:
+        if (until := self.throttled_until.get(platform)) is not None:
+            remaining = until - monotonic()
+            if remaining > 0:
+                raise Failure(Code.RATE, retry_after=remaining)
+            del self.throttled_until[platform]
 
     async def progress_status(self, job, lang: str, phase: str, *, transfer: TransferProgress | None = None):
         await status(
@@ -467,6 +484,7 @@ class Worker:
                     pass
 
     async def request(self, endpoint: str, folder: Path, job, lang: str) -> dict:
+        self.check_throttle(job.platform)
         operation_timeout = (
             min(self.config.inspection_timeout, self.config.download_timeout)
             if job.output == "inspect"
@@ -490,6 +508,8 @@ class Worker:
                 done, _ = await asyncio.wait([request], timeout=PROGRESS_INTERVAL)
                 if done:
                     result = request.result()
+                    if (trace := CURRENT.get()) is not None:
+                        trace.capture(result)
                     timings = result.get("timings", {})
                     self.metrics.transfer("cdn", timings.get("http_payload_bytes"), timings.get("download"))
                     for stage, seconds in timings.items():
@@ -497,7 +517,7 @@ class Worker:
                             self.metrics.observe(stage, seconds)
                     if "error" in result:
                         mark(result.get("stage", "processor_rpc"))
-                        raise Failure(Code(result["error"]), retry_after=result.get("retry_after", 0))
+                        raise Failure.from_response(result)
                     return result
                 if job.output == "inspect":
                     continue
@@ -690,6 +710,8 @@ class Worker:
                 diagnostics=diagnostic,
             )
         self.metrics.outcome(job.platform, True, cached)
+        if trace is not None:
+            trace.report(job, "cached" if cached else "delivered")
         self.metrics.observe("total", elapsed)
         if cache_key:
             files = [{k: v for k, v in item.items() if k != "message_id"} for item in job.delivered]
